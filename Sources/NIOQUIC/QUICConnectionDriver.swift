@@ -36,6 +36,8 @@ enum QUICConnectionDriver: Hashable, Sendable {
     ///
     /// In debug builds, the `NIOQUIC_DRIVER` environment variable (`swift-network` or `standalone`)
     /// overrides it, so that a whole test suite can run on one driver.
+    ///
+    /// - Precondition: `NIOQUIC_DRIVER` is unset, empty, `swift-network` or `standalone`.
     static var `default`: Self {
         #if DEBUG
         if let environmentDefault = Self.environmentDefault {
@@ -51,12 +53,15 @@ enum QUICConnectionDriver: Hashable, Sendable {
             return nil
         }
         switch String(cString: value) {
+        case "":
+            return nil
         case "swift-network":
             return .swiftNetwork
         case "standalone":
             return .standalone
-        default:
-            return nil
+        case let unknown:
+            // A typo would otherwise run the whole suite on the default driver.
+            preconditionFailure("NIOQUIC_DRIVER is '\(unknown)', not 'swift-network' or 'standalone'")
         }
     }()
     #endif

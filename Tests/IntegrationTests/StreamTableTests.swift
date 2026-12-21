@@ -1043,7 +1043,7 @@ struct StreamTableTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all)
     func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: DriverPairing) async throws {
-        try await withKnownIssue("The standalone driver sends no datagrams yet (PR 2.1)") {
+        try await withKnownIssue("The standalone driver sends no datagrams yet") {
             try await Self.streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: drivers)
         } when: {
             drivers.involvesStandalone

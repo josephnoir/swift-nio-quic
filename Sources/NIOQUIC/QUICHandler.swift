@@ -1343,48 +1343,26 @@ extension QUICHandler where Consumer: ~Copyable {
         quicConnection: CreatedConnection,
         handle: ConnectionHandle
     ) -> QUICConnectionChannel<Consumer> {
+        let connection: QUICConnectionChannel<Consumer>.Connection
+        let role: Role
+        let table: QUICStreamTable<Consumer>?
         switch quicConnection {
-        case .swiftNetwork(let connection):
-            return self.makeQUICConnectionChannel(quicConnection: connection, handle: handle)
+        case .swiftNetwork(let quicConnection):
+            connection = .live(quicConnection)
+            role = quicConnection.role
+            table = quicConnection.streamTable
         case .standalone(let driver):
-            return self.makeQUICConnectionChannel(driver: driver, handle: handle)
+            connection = .standalone(driver)
+            role = driver.role
+            table = driver.streamTable
         }
-    }
-
-    private func makeQUICConnectionChannel(
-        driver: StandaloneQUICDriver<Consumer>,
-        handle: ConnectionHandle
-    ) -> QUICConnectionChannel<Consumer> {
-        let table = driver.streamTable
 
         let channel = QUICConnectionChannel(
             udpChannel: self.udpChannel,
-            connection: .standalone(driver),
+            connection: connection,
             registrar: .live(QUICHandler<Consumer>.RegistrarView(self, handle: handle)),
             transport: .live(QUICHandler<Consumer>.ChildView(self)),
-            isServer: driver.role == .server,
-            table: table
-        )
-
-        if table != nil, let makeConsumer = self.makeConsumer {
-            channel.setConsumer(makeConsumer(QUICStreamConnection(channel: channel)))
-        }
-
-        return channel
-    }
-
-    private func makeQUICConnectionChannel(
-        quicConnection: SwiftNetworkQUICConnection<Consumer>,
-        handle: ConnectionHandle
-    ) -> QUICConnectionChannel<Consumer> {
-        let table = quicConnection.streamTable
-
-        let channel = QUICConnectionChannel(
-            udpChannel: self.udpChannel,
-            connection: .live(quicConnection),
-            registrar: .live(QUICHandler<Consumer>.RegistrarView(self, handle: handle)),
-            transport: .live(QUICHandler<Consumer>.ChildView(self)),
-            isServer: quicConnection.role == .server,
+            isServer: role == .server,
             table: table
         )
 
