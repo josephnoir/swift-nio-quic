@@ -453,7 +453,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         case .connected(let flow?):
             self.streamTable?.standaloneStreamConnected(flow: flow, id: self.streamID(of: flow))
         case .newInboundFlow(let flow, let tag):
-            self.streamTable?.standaloneInboundStream(flow: flow, id: QUICStreamID(rawValue: tag))
+            let id = QUICStreamID(rawValue: tag)
+            let isTaken = self.streamTable?.standaloneInboundStream(flow: flow, id: id) ?? false
+            if !isTaken {
+                // The table has closed.
+                self.connection.disconnect(flow: flow, error: nil)
+                self.connection.teardown(flow: flow)
+            }
         case .inboundDataAvailable(let flow?):
             self.streamTable?.standaloneStream(flow: flow, events: .readable)
         case .outboundRoomAvailable(let flow?):
@@ -766,6 +772,19 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.advanceClock()
         self.connection.disconnect(flow: flow, error: error)
         self.connection.teardown(flow: flow)
+        self.afterCall()
+    }
+
+    /// Disconnects the streams and releases their flows, after which they take no calls.
+    func closeStreams(_ flows: [StandaloneFlowID], error: NetworkError?) {
+        if flows.isEmpty {
+            return
+        }
+        self.advanceClock()
+        for flow in flows {
+            self.connection.disconnect(flow: flow, error: error)
+            self.connection.teardown(flow: flow)
+        }
         self.afterCall()
     }
 }
