@@ -39,7 +39,13 @@ extension QUICStreamCore {
 
     fileprivate mutating func expectFlushRefused(fin: Bool) {
         do {
-            _ = try self.flush(fin: fin)
+            switch try self.flush(fin: fin) {
+            case .some(var frames):
+                // Unfinalized frames trap as they are released.
+                frames.finalizeAllFramesAsFailed()
+            case .none:
+                ()
+            }
             Issue.record("Expected flush to be refused")
         } catch {
             ()  // Refused, as expected.
