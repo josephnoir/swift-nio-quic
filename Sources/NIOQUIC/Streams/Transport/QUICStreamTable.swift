@@ -403,7 +403,11 @@ extension QUICStreamTable where Consumer: ~Copyable {
         guard let transport = self._transportStates.pointer(for: handle) else { return }
 
         if transport.pointee.core.receiveStopSending(code: code) {
-            self.abortOutbound(of: transport, error: NetworkError(quicApplicationError: code.rawValue), in: &eventContext)
+            self.abortOutbound(
+                of: transport,
+                error: NetworkError(quicApplicationError: code.rawValue),
+                in: &eventContext
+            )
         }
         transport.pointee.stopSendingCode = code
 
