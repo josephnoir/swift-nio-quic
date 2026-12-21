@@ -670,13 +670,14 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             return false
         }
 
+        let code = UInt64(exactly: errorCode)
         let error: NetworkError?
-        if isApplicationClose {
-            error = NetworkError(quicApplicationError: UInt64(errorCode), reason: reason)
-        } else if let transportError = QUICTransportError(UInt64(errorCode), reason) {
+        if isApplicationClose, let code {
+            error = NetworkError(quicApplicationError: code, reason: reason)
+        } else if !isApplicationClose, let code, let transportError = QUICTransportError(code, reason) {
             error = NetworkError(quicTransportError: transportError)
         } else {
-            // Not a transport error code: close without one.
+            // Not an error code QUIC carries, say a negative one: close without one.
             error = nil
         }
 
