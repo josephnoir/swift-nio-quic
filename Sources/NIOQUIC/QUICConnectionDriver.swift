@@ -44,7 +44,8 @@ enum QUICConnectionDriver: Hashable, Sendable {
             return environmentDefault
         }
         #endif
-        return .swiftNetwork
+        // Benchmarking only: a release build has no `NIOQUIC_DRIVER`.
+        return .standalone
     }
 
     #if DEBUG
