@@ -23,7 +23,12 @@ import NIOQUICHelpers
 @available(anyAppleOS 27, *)
 extension QUICStreamTable where Consumer: ~Copyable {
     /// The peer opened a stream. Its flow is connected and may hold data already.
-    func standaloneInboundStream(flow: StandaloneFlowID, id: QUICStreamID) {
+    ///
+    /// - Returns: Whether the table took the stream. A closed table takes none.
+    func standaloneInboundStream(flow: StandaloneFlowID, id: QUICStreamID) -> Bool {
+        if self.isClosed {
+            return false
+        }
         let handle = self.insertSlot(id: id, state: nil)
         guard let transport = self._transportStates.pointer(for: handle) else {
             preconditionFailure("slot for \(handle) was recycled while it was made")
@@ -32,6 +37,7 @@ extension QUICStreamTable where Consumer: ~Copyable {
         self._byStandaloneFlow[flow] = handle
         self.assignID(id, to: handle)
         self._markReady(handle: handle, transport: transport, events: [.opened, .readable])
+        return true
     }
 
     /// The connection assigned a stream the local peer opened its ID.
@@ -224,21 +230,28 @@ extension QUICStreamTable where Consumer: ~Copyable {
         // Close in case it isn't already (close is idempotent).
         let error = transport.pointee.disconnectError
         transport.pointee.core.close(error: error)
+
+        // Vacated before the flow closes: closing it takes the connection's events.
+        self._transportStates.removeValue(for: handle)
+        self._consumerStates.removeValue(at: handle.index)
         if let flow {
             driver.closeStream(flow, error: error)
         }
-
-        self._transportStates.removeValue(for: handle)
-        self._consumerStates.removeValue(at: handle.index)
     }
 
     /// Closes and vacates every remaining slot, without a visit. See `forceCloseAll(error:in:)`.
     func standaloneForceCloseAll(error: NetworkError?, on driver: StandaloneQUICDriver<Consumer>) {
+        var flows: [StandaloneFlowID] = []
+        flows.reserveCapacity(self._byStandaloneFlow.count)
         self.removeAllSlots { transport in
             transport.core.close(error: error)
             if let flow = transport.standaloneFlow {
-                driver.closeStream(flow, error: error)
+                flows.append(flow)
             }
         }
+        // Closed before the flows close, which takes the connection's events: a stream the peer
+        // opens meanwhile is turned down.
+        self.retireAnchor()
+        driver.closeStreams(flows, error: error)
     }
 }
