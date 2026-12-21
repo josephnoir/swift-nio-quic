@@ -1,0 +1,237 @@
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the SwiftNIO open source project
+//
+// Copyright (c) 2026 Apple Inc. and the SwiftNIO project authors
+// Licensed under Apache License v2.0
+//
+// See LICENSE.txt for license information
+// See CONTRIBUTORS.txt for the list of SwiftNIO project authors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+import NIOConcurrencyHelpers
+import NIOCore
+import NIOPosix
+import NIOQUICHelpers
+import Testing
+
+@testable import NIOQUIC
+
+/// QUIC datagrams (RFC 9221) on the connection channel of connections that serve a stream consumer,
+/// on every pairing of drivers.
+@Suite(.timeLimit(.minutes(1)))
+struct StreamTableDatagramTests {
+    enum Side: CaseIterable, CustomTestStringConvertible {
+        case client
+        case server
+
+        var testDescription: String {
+            switch self {
+            case .client: return "the client"
+            case .server: return "the server"
+            }
+        }
+    }
+
+    /// A datagram written on the client's connection channel arrives on the server's, and back.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func aDatagramIsEchoed(drivers: DriverPairing) async throws {
+        let echoed = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let addEcho: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(DatagramEcho())
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            client: RecordConsumer(recording: StreamRecording()),
+            server: EchoConsumer(),
+            onServerConnection: addEcho
+        ) { pair in
+            let channel = pair.clientConnection.channel
+            try await channel.eventLoop.submit {
+                try channel.pipeline.syncOperations.addHandler(DatagramCapture(onDatagram: { echoed.succeed($0) }))
+            }.get()
+
+            try await channel.writeAndFlush(ByteBuffer(string: "ping"))
+            #expect(try await echoed.futureResult.get() == ByteBuffer(string: "ping"))
+        }
+    }
+
+    /// A stream opened from a datagram's `channelRead` gets its ID straight away and is answered:
+    /// the read runs once the driver has taken the connection's events, not while it takes them.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func aStreamOpenedFromADatagramReadIsAnswered(drivers: DriverPairing) async throws {
+        let recording = StreamRecording()
+        let addEcho: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(DatagramEcho())
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            client: RecordConsumer(recording: recording),
+            server: EchoConsumer(),
+            onServerConnection: addEcho
+        ) { pair in
+            let connection = pair.clientConnection
+            try await connection.eventLoop.submit {
+                try connection.channel.pipeline.syncOperations.addHandler(
+                    StreamOpeningDatagramReader(connection: connection, request: ByteBuffer(string: "GET"))
+                )
+            }.get()
+
+            // The server echoes the datagram, and the client opens the stream as the echo arrives.
+            try await connection.channel.writeAndFlush(ByteBuffer(string: "open a stream"))
+            let visits = await recording.visits(until: { visit in
+                if case .endOfStream = visit.readOutcome { return true }
+                return false
+            })
+            #expect(visits.last.map { String(buffer: $0.bytesReadSoFar) } == "GET")
+        }
+    }
+
+    /// A datagram written before the handshake completes goes out once it has.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func aDatagramWrittenBeforeTheHandshakeIsSent(drivers: DriverPairing) async throws {
+        let received = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let written = makePromise(of: Void.self, timeout: .seconds(10))
+        let wasActiveWhenWritten = NIOLockedValueBox<Bool?>(nil)
+
+        let pair = try await makeConsumerPair(
+            drivers: drivers,
+            makeClientConsumer: { (connection: QUICStreamConnection<RecordConsumer>) -> RecordConsumer in
+                try! connection.channel.pipeline.syncOperations.addHandler(
+                    DatagramCapture(onDatagram: { received.succeed($0) })
+                )
+                return RecordConsumer(recording: StreamRecording())
+            },
+            makeServerConsumer: { (connection: QUICStreamConnection<EchoConsumer>) -> EchoConsumer in
+                // The connection is only being made: the server has yet to answer the client.
+                let channel = connection.channel
+                channel.eventLoop.execute {
+                    wasActiveWhenWritten.withLockedValue { $0 = channel.isActive }
+                    channel.writeAndFlush(ByteBuffer(string: "server speaks first"), promise: written)
+                }
+                return EchoConsumer()
+            }
+        )
+
+        do {
+            try await written.futureResult.get()
+            #expect(try await received.futureResult.get() == ByteBuffer(string: "server speaks first"))
+            #expect(wasActiveWhenWritten.withLockedValue { $0 } == false)
+            try await pair.close()
+        } catch {
+            try? await pair.close()
+            throw error
+        }
+    }
+
+    /// A side whose `maxDatagramFrameSize` is zero is sent no datagrams, but sends them to a peer
+    /// that accepts them, and the connection stays open.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all, Side.allCases)
+    func aSideThatAcceptsNoDatagramsSendsButIsSentNone(drivers: DriverPairing, refuser: Side) async throws {
+        let clientReceived = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let serverReceived = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
+        let configureClient: (inout QUICConfiguration) -> Void = {
+            if refuser == .client { $0.maxDatagramFrameSize = 0 }
+        }
+        let configureServer: (inout QUICConfiguration) -> Void = {
+            if refuser == .server { $0.maxDatagramFrameSize = 0 }
+        }
+        let captureServerDatagrams: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(
+                DatagramCapture(onDatagram: { serverReceived.succeed($0) })
+            )
+            serverConnection.withLockedValue { $0 = connection }
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            configureClient: configureClient,
+            configureServer: configureServer,
+            client: RecordConsumer(recording: StreamRecording()),
+            server: EchoConsumer(),
+            onServerConnection: captureServerDatagrams
+        ) { pair in
+            let client = pair.clientConnection.channel
+            try await client.eventLoop.submit {
+                try client.pipeline.syncOperations.addHandler(
+                    DatagramCapture(onDatagram: { clientReceived.succeed($0) })
+                )
+            }.get()
+            let server = try #require(serverConnection.withLockedValue { $0 }).channel
+
+            let (sender, receiver, received) =
+                refuser == .client
+                ? (client, server, serverReceived) : (server, client, clientReceived)
+
+            // A write completes once the handshake has told the writer the peer's limit.
+            await #expect(throws: QUICError.peerDoesNotAcceptDatagrams) {
+                try await receiver.writeAndFlush(ByteBuffer(string: "refused"))
+            }
+            try await sender.writeAndFlush(ByteBuffer(string: "accepted"))
+            #expect(try await received.futureResult.get() == ByteBuffer(string: "accepted"))
+
+            #expect(client.isActive)
+            #expect(server.isActive)
+        }
+    }
+}
+
+/// Opens a stream from inside the `channelRead` of the first datagram, and writes `request` on it.
+@available(anyAppleOS 27, *)
+private final class StreamOpeningDatagramReader: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+
+    private let connection: QUICStreamConnection<RecordConsumer>
+    private let request: ByteBuffer
+    private var hasOpened = false
+
+    init(connection: QUICStreamConnection<RecordConsumer>, request: ByteBuffer) {
+        self.connection = connection
+        self.request = request
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if self.hasOpened {
+            return
+        }
+        self.hasOpened = true
+        let request = self.request
+        do {
+            try self.connection.assumeIsolated().withStreams { streams in
+                let handle = try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
+                try streams.withStream(handle: handle) { stream, _ in
+                    stream.write(request)
+                    try stream.flush(fin: true)
+                }
+            }
+        } catch {
+            context.fireErrorCaught(error)
+        }
+    }
+}
+
+/// Writes every datagram it reads back to the peer.
+@available(anyAppleOS 27, *)
+private final class DatagramEcho: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        context.write(data, promise: nil)
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        context.flush()
+        context.fireChannelReadComplete()
+    }
+}

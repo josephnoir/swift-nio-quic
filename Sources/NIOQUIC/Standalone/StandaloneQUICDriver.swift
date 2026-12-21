@@ -67,6 +67,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// Datagrams received in the current read loop, handed to the connection when it ends.
     private var inbound: FrameArray
 
+    /// The connection's datagram (RFC 9221) flow, opened with the connection, until it disconnects.
+    private var datagramFlow: StandaloneFlowID?
+    /// Whether the datagram flow has connected, so that it takes datagrams.
+    private var isDatagramFlowConnected: Bool
+    /// Datagrams written since the last flush, or before the datagram flow connected.
+    private var outboundDatagrams: FrameArray
+
     /// Whether a read loop is in progress: output goes out when it ends.
     private var inReadLoop: Bool
     /// Whether the connection was told that outbound data is batched.
@@ -98,6 +105,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         // `dropChannelReferences()` finalized them if the channel was made: a frame traps if it's
         // released unfinalized.
         self.inbound.finalizeAllFramesAsFailed()
+        self.outboundDatagrams.finalizeAllFramesAsFailed()
         self.coalescer.finalizeAllFramesAsFailed()
         #if DEBUG
         self._forTesting_onDeinit?()
@@ -127,6 +135,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.framePool = framePool
         self.coalescer = GSOCoalescer(remoteAddress: remoteAddress, framePool: framePool, maxSegments: maxSegments)
         self.inbound = FrameArray(capacity: 16)
+        self.datagramFlow = nil
+        self.isDatagramFlowConnected = false
+        self.outboundDatagrams = FrameArray()
         self.inReadLoop = false
         self.batching = false
         self.drainScheduled = false
@@ -318,6 +329,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
         driver.advanceClock()
         driver.connection.connect()
+        driver.openDatagramFlow()
         driver.afterCall()
         return driver
     }
@@ -455,6 +467,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
                 channelView.handshakeCompleted(peerMaxDatagramFrameSize: peerMaxDatagramFrameSize)
             case .closed(let error):
                 channelView.connectionClosed(error: error)
+            case .datagramRead(let datagram):
+                channelView.datagramRead(datagram)
+            case .datagramError(let error):
+                channelView.datagramError(error)
             }
         }
         return outcome
@@ -464,6 +480,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         switch event {
         case .connected(nil):
             self.connectionConnected()
+        case .connected(let flow?) where flow == self.datagramFlow:
+            self.datagramFlowConnected()
         case .connected(let flow?):
             self.streamTable?.standaloneStreamConnected(flow: flow, id: self.streamID(of: flow))
         case .newInboundFlow(let flow, let tag):
@@ -476,14 +494,21 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
                 self.connection.disconnect(flow: flow, error: nil)
                 self.connection.teardown(flow: flow)
             }
+        case .inboundDataAvailable(let flow?) where flow == self.datagramFlow:
+            self.readDatagrams(from: flow)
         case .inboundDataAvailable(let flow?):
             self.streamTable?.standaloneStream(flow: flow, events: .readable)
+        case .outboundRoomAvailable(let flow?) where flow == self.datagramFlow:
+            ()  // Datagrams aren't flow controlled: the driver sends them as they are flushed.
         case .outboundRoomAvailable(let flow?):
             self.streamTable?.standaloneStream(flow: flow, events: .writable)
         case .inboundAborted(let flow?, let error):
             self.streamTable?.standalonePeerResetStream(flow: flow, error: error)
         case .outboundAborted(let flow?, let error):
             self.streamTable?.standalonePeerStoppedSending(flow: flow, error: error)
+        case .disconnected(let flow?, _) where flow == self.datagramFlow:
+            // The connection reports its own close; the flow's error adds nothing.
+            self.closeDatagramFlow()
         case .disconnected(let flow?, let error):
             self.streamTable?.standaloneStreamDisconnected(flow: flow, error: error)
         case .disconnected(nil, let error):
@@ -507,8 +532,18 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         case .invalidTransition:
             return
         }
-        // The driver attaches no datagram flow, so the peer can't be sent any.
-        self.channelDeliveries.append(.handshakeCompleted(peerMaxDatagramFrameSize: 0))
+        // The channel sends the datagrams written before the handshake once it knows the peer's size.
+        self.channelDeliveries.append(.handshakeCompleted(peerMaxDatagramFrameSize: self.peerMaxDatagramFrameSize()))
+    }
+
+    /// The peer's advertised `max_datagram_frame_size`, `0` if it accepts no datagrams or the driver
+    /// has no datagram flow to send them on.
+    private func peerMaxDatagramFrameSize() -> Int {
+        if self.datagramFlow == nil {
+            return 0
+        }
+        let metadata = self.connection.getConnectionMetadata()?.connectionMetadata
+        return Int(metadata?.remoteMaxDatagramFrameSize ?? 0)
     }
 
     private func connectionDisconnected(error: NetworkError?) {
@@ -580,6 +615,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.wakeup.target.value = nil
         self.environment.setOutputFrameProvider(nil)
         self.inbound.finalizeAllFramesAsFailed()
+        self.outboundDatagrams.finalizeAllFramesAsFailed()
         self.coalescer.finalizeAllFramesAsFailed()
     }
 
@@ -705,12 +741,108 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The consumer learns that the connection closes through its stream table.
     func quiesceStreams() {}
 
-    /// The driver attaches no datagram flow yet.
-    func writeDatagram(_ datagram: ByteBuffer) -> Bool {
-        false
+    // MARK: - QUIC datagrams
+
+    /// Opens and connects the connection's datagram flow. Call before any packet is fed in, so that
+    /// the flow exists before a DATAGRAM frame can arrive.
+    ///
+    /// The flow is opened whatever `maxDatagramFrameSize` says: zero only means that the peer can't
+    /// send datagrams, and this side still sends to a peer that accepts them.
+    private func openDatagramFlow() {
+        do throws(NetworkError) {
+            let flow = try self.connection.openDatagramFlow()
+            self.datagramFlow = flow
+            self.connection.connect(flow: flow)
+        } catch {
+            // Without the flow, the channel learns that the peer accepts no datagrams.
+            self.logger.error("Failed to open the QUIC datagram flow: \(error)")
+        }
     }
 
-    func flushDatagrams() {}
+    private func datagramFlowConnected() {
+        self.isDatagramFlowConnected = true
+        // Datagrams flushed before the flow connected.
+        self.sendOutboundDatagrams()
+    }
+
+    /// Hands every datagram the connection received on `flow` to the channel.
+    private func readDatagrams(from flow: StandaloneFlowID) {
+        while true {
+            let received: FrameArray?
+            do throws(NetworkError) {
+                received = try self.connection.receiveDatagrams(flow: flow, maximumDatagramCount: .max)
+            } catch {
+                self.logger.error("Failed to receive QUIC datagrams: \(error)")
+                return
+            }
+            guard case .some(var frames) = consume received, !frames.isEmpty else {
+                return
+            }
+            frames.iterateMutableFrames { frame in
+                // The channel's buffer outlives the frame, whose memory the connection reuses.
+                if let datagram = frame.span?.withUnsafeBufferPointer({ ByteBuffer(bytes: $0) }) {
+                    self.channelDeliveries.append(.datagramRead(datagram))
+                }
+                frame.finalize(success: true)
+                return true
+            }
+        }
+    }
+
+    /// Releases the datagram flow, dropping the datagrams it didn't send. Writes fail from now on.
+    private func closeDatagramFlow() {
+        guard let flow = self.datagramFlow else {
+            return
+        }
+        if !self.outboundDatagrams.isEmpty {
+            self.logger.debug("Dropping \(self.outboundDatagrams.count) unsent datagrams as the datagram flow closes")
+            self.outboundDatagrams.finalizeAllFramesAsFailed()
+        }
+        self.datagramFlow = nil
+        self.isDatagramFlowConnected = false
+        self.connection.teardown(flow: flow)
+    }
+
+    /// Queues `datagram` for the next ``flushDatagrams()``.
+    ///
+    /// The connection enforces the size on the wire as it packs the datagram: the peer's
+    /// `max_datagram_frame_size` and the path MTU.
+    ///
+    /// - Returns: `false` if there's no datagram flow to send it on.
+    func writeDatagram(_ datagram: ByteBuffer) -> Bool {
+        if self.datagramFlow == nil {
+            return false
+        }
+        var datagram = datagram
+        datagram.withUnsafeMutableReadableBytesWithStorageManagement2 { buffer, owner in
+            self.outboundDatagrams.add(frame: Frame(customBuffer: buffer, owner: owner))
+        }
+        return true
+    }
+
+    /// Hands the datagrams written since the last flush to the connection, once the datagram flow
+    /// has connected.
+    func flushDatagrams() {
+        if self.outboundDatagrams.isEmpty {
+            return
+        }
+        self.advanceClock()
+        self.sendOutboundDatagrams()
+        self.afterCall()
+    }
+
+    private func sendOutboundDatagrams() {
+        guard let flow = self.datagramFlow, self.isDatagramFlowConnected, !self.outboundDatagrams.isEmpty else {
+            return
+        }
+        do throws(NetworkError) {
+            try self.connection.sendDatagrams(flow: flow, self.outboundDatagrams.drainArray())
+        } catch {
+            // The connection took the datagrams, which are lost.
+            self.logger.error("Failed to send QUIC datagrams: \(error)")
+            self.channelDeliveries.append(.datagramError(error))
+        }
+    }
 
     // MARK: - Streams
 
@@ -838,6 +970,10 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         case handshakeCompleted(peerMaxDatagramFrameSize: Int)
         /// The connection closed, with an error or cleanly.
         case closed((any Error)?)
+        /// A datagram arrived, for a `channelRead`.
+        case datagramRead(ByteBuffer)
+        /// Sending datagrams failed, for an `errorCaught`.
+        case datagramError(any Error)
     }
 }
 
