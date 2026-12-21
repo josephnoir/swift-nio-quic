@@ -68,7 +68,8 @@ enum QUICConnectionDriver: Hashable, Sendable {
         case .swiftNetwork:
             return .swiftNetwork
         case .standalone:
-            return Self.standaloneSupports(configuration, usesStreamTable: usesStreamTable) ? .standalone : .swiftNetwork
+            return Self.standaloneSupports(configuration, usesStreamTable: usesStreamTable)
+                ? .standalone : .swiftNetwork
         }
     }
 
