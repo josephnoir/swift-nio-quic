@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import DequeModule
 import Logging
 import NIOCore
 import NIOQUICHelpers
@@ -27,8 +28,9 @@ import Synchronization
 /// standalone backend calls into the driver.
 ///
 /// Every call into the connection is followed by ``afterCall()``. Taking the connection's events only
-/// updates NIOQUIC's state, the stream table's and the channel's: consumer code runs after it, from
-/// the table's visits.
+/// updates NIOQUIC's state: what the channel is told runs once they're taken, and the consumer runs
+/// from the table's visits. So code that calls back into the connection finds its events taken
+/// straight away.
 @available(anyAppleOS 27, *)
 final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The QUIC connection. Released with the driver, which detaches everything it holds.
@@ -77,6 +79,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// Whether the driver is taking the connection's events; a call made meanwhile leaves its
     /// events for the loop in progress.
     private var isProcessingEvents: Bool
+    /// What the channel is told, queued while the driver takes the connection's events, and kept
+    /// until the channel exists.
+    private var channelDeliveries: Deque<ChannelDelivery>
 
     /// The connection's timer: when it's armed for, and its handle.
     private var timer: (deadline: NIODeadline, callback: NIOScheduledCallback)?
@@ -121,6 +126,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.drainScheduled = false
         self.outputReady = false
         self.isProcessingEvents = false
+        self.channelDeliveries = []
         self.timer = nil
         self.wakeup = Wakeup(eventLoop: eventLoop)
     }
@@ -349,8 +355,14 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// The connection asked for a turn, possibly from another thread.
     fileprivate func workAvailable() {
+        if !self.environment.needsAsync {
+            return  // A call since the request already ran the work.
+        }
         self.advanceClock()
-        self.afterCall()
+        self.environment.turn()
+        let didDeliver = self.processEvents()
+        self.rescheduleTimer()
+        self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
     }
 
     private func rescheduleTimer() {
@@ -378,25 +390,60 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     fileprivate func timerFired() {
         self.timer = nil
         self.environment.turn(now: Self.instant(for: self.eventLoop.now))
-        self.processEvents()
+        let didDeliver = self.processEvents()
         self.rescheduleTimer()
-        if self.outputReady {
+        self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
+    }
+
+    /// Ends a call the event loop made: sends the connection's output, and applies the lifecycle
+    /// transition the channel was told about, say a handshake that completed with nothing to send.
+    private func drainAndReconcileIfNeeded(didDeliver: Bool) {
+        if self.inReadLoop {
+            return  // The read loop drains and reconciles as it ends.
+        }
+        if self.outputReady || didDeliver {
             self.channelView?.drainOutboundAndReconcileLifecycle()
         }
     }
 
     // MARK: - Events
 
-    private func processEvents() {
+    /// Takes the connection's events, then tells the channel what they queued.
+    ///
+    /// - Returns: Whether the channel was told anything.
+    @discardableResult
+    private func processEvents() -> Bool {
         if self.isProcessingEvents {
-            return
+            return false
         }
         self.isProcessingEvents = true
-        defer { self.isProcessingEvents = false }
-
         while let event = self.environment.nextEvent() {
             self.handle(event)
         }
+        self.isProcessingEvents = false
+
+        return self.deliverToChannel()
+    }
+
+    /// Tells the channel what taking the connection's events queued, in order. Keeps it while the
+    /// channel doesn't exist yet.
+    ///
+    /// Channel code runs from here, and may call into the connection, which delivers the rest of
+    /// the queue before it returns.
+    ///
+    /// - Returns: Whether the channel was told anything.
+    private func deliverToChannel() -> Bool {
+        var didDeliver = false
+        while let channelView = self.channelView, let delivery = self.channelDeliveries.popFirst() {
+            didDeliver = true
+            switch delivery {
+            case .handshakeCompleted(let peerMaxDatagramFrameSize):
+                channelView.handshakeCompleted(peerMaxDatagramFrameSize: peerMaxDatagramFrameSize)
+            case .closed(let error):
+                channelView.connectionClosed(error: error)
+            }
+        }
+        return didDeliver
     }
 
     private func handle(_ event: StandaloneEvent) {
@@ -439,7 +486,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             return
         }
         // The driver attaches no datagram flow, so the peer can't be sent any.
-        self.channelView?.handshakeCompleted(peerMaxDatagramFrameSize: 0)
+        self.channelDeliveries.append(.handshakeCompleted(peerMaxDatagramFrameSize: 0))
     }
 
     private func connectionDisconnected(error: NetworkError?) {
@@ -462,10 +509,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             case .notDraining:
                 self.logger.warning("Unexpected state when completing draining")
             }
-            self.channelView?.connectionClosed(error: error)
+            self.channelDeliveries.append(.closed(error))
         case .completeClosing:
             // The close was local: tell the channel, which may not have initiated it.
-            self.channelView?.connectionClosed(error: nil)
+            self.channelDeliveries.append(.closed(nil))
         case .alreadyClosing:
             self.logger.trace("Already closing, ignoring disconnected event")
         case .invalidTransition:
@@ -484,6 +531,14 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.streamTable?.outOfBandDrain = {
             self.channelView?.drainStreams()
         }
+        if !self.channelDeliveries.isEmpty {
+            // The connection reported something before the channel existed, say a connect that
+            // failed straight away. Tell the channel once it's set up.
+            self.eventLoop.assumeIsolatedUnsafeUnchecked().execute {
+                let didDeliver = self.deliverToChannel()
+                self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
+            }
+        }
     }
 
     /// Drops every reference the driver holds back to the channel, and stops driving the connection.
@@ -493,6 +548,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// calls this once it has gone inactive.
     func dropChannelReferences() {
         self.channelView = nil
+        self.channelDeliveries.removeAll()
         self.streamTable?.outOfBandDrain = nil
         // The table holds the driver as its backend. `closeAll` normally retired it already.
         self.streamTable?.retireAnchor()
@@ -718,6 +774,19 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
 @available(anyAppleOS 27, *)
 extension StandaloneQUICDriver: QUICConnectionProtocol where Consumer: ~Copyable {}
+
+// MARK: - Channel deliveries
+
+@available(anyAppleOS 27, *)
+extension StandaloneQUICDriver where Consumer: ~Copyable {
+    /// A call into the channel, queued while the driver takes the connection's events.
+    fileprivate enum ChannelDelivery {
+        /// The handshake completed. The peer accepts datagrams up to the given size, none if it's zero.
+        case handshakeCompleted(peerMaxDatagramFrameSize: Int)
+        /// The connection closed, with an error or cleanly.
+        case closed((any Error)?)
+    }
+}
 
 // MARK: - Timer and wake-up
 

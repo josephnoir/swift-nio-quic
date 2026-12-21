@@ -967,12 +967,13 @@ struct StreamTableTests {
     /// A consumer can close the connection from inside a visit. Going inactive, which closes every
     /// stream into the consumer, waits until the visit is over.
     @available(anyAppleOS 27, *)
-    @Test
-    func aConsumerClosesTheConnectionFromInsideAVisit() async throws {
+    @Test(arguments: DriverPairing.all)
+    func aConsumerClosesTheConnectionFromInsideAVisit(drivers: DriverPairing) async throws {
         let serverClosed = makePromise(of: Void.self, timeout: .seconds(10))
         let serverConnection = NIOLockedValueBox<QUICStreamConnection<CallbackConsumer<ByteBuffer>>?>(nil)
 
         let pair = try await makeConsumerPair(
+            drivers: drivers,
             makeClientConsumer: { _ in RecordConsumer(recording: StreamRecording()) },
             makeServerConsumer: { (connection: QUICStreamConnection<CallbackConsumer<ByteBuffer>>) in
                 connection.channel.closeFuture.whenComplete { _ in serverClosed.succeed() }
@@ -999,12 +1000,13 @@ struct StreamTableTests {
     /// A consumer can close the connection from inside `withStreams`, while it holds a stream. The
     /// streams close into the consumer once `withStreams` returns, not while it runs.
     @available(anyAppleOS 27, *)
-    @Test
-    func aConsumerClosesTheConnectionFromInsideWithStream() async throws {
+    @Test(arguments: DriverPairing.all)
+    func aConsumerClosesTheConnectionFromInsideWithStream(drivers: DriverPairing) async throws {
         let insideWithStreams = NIOLockedValueBox(false)
         let closedInsideWithStreams = NIOLockedValueBox(false)
         let closed = makePromise(of: Void.self, timeout: .seconds(10))
         let pair = try await makeConsumerPair(
+            drivers: drivers,
             makeClientConsumer: { _ in
                 CallbackConsumer(makeState: { ByteBuffer() }) { visit in
                     if visit.events.contains(.closed) {
