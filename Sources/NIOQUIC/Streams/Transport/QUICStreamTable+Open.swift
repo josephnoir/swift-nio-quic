@@ -38,8 +38,13 @@ extension QUICStreamTable where Consumer: ~Copyable {
 
         if self.isClosed { throw QUICError.invalidStreamState }
 
-        if let driver = self.standalone {
+        switch self.backing {
+        case .swiftNetwork:
+            ()
+        case .standalone(let driver):
             return try self.standaloneOpen(type, state: state, on: driver)
+        case .standaloneClosed:
+            throw QUICError.invalidStreamState
         }
         guard let opener = self.opener else { throw QUICError.invalidStreamState }
 
