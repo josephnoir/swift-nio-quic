@@ -23,7 +23,6 @@ import XCTest
 /// Bind a UDP datagram channel and add a QUIC server `QUICHandler` to its pipeline.
 ///
 /// - Parameters:
-///   - driver: The implementation that drives the server's connections.
 ///   - udpChannelInitializer: Called once the UDP channel is bound, before
 ///     the `QUICHandler` is added. Use this to install handlers on the
 ///     UDP channel pipeline.
@@ -42,7 +41,6 @@ func createServerChannel(
     logger: Logger,
     maxDatagramFrameSize: Int = 65535,
     initialPacketSize: InitialPacketSize = .fixed(1200),
-    driver: QUICConnectionDriver = .default,
     udpChannelInitializer: @Sendable @escaping (any Channel) throws -> Void = { _ in },
     inboundConnectionInitializer:
         @Sendable @escaping (any Channel, NIOQUIC.QUICStreamCreator) -> EventLoopFuture<Void>,
@@ -66,7 +64,6 @@ func createServerChannel(
         host: host,
         port: port,
         quicConfiguration: quicConfiguration,
-        driver: driver,
         logger: logger,
         udpChannelInitializer: udpChannelInitializer,
         inboundConnectionInitializer: inboundConnectionInitializer,
@@ -77,11 +74,9 @@ func createServerChannel(
 
 /// Bind a UDP datagram channel and add a QUIC client `QUICHandler` to its pipeline.
 ///
-/// - Parameters:
-///   - driver: The implementation that drives the client's connections.
-///   - udpChannelInitializer: Called once the UDP channel is bound,
-///     before the `QUICHandler` is added. Use this to install handlers on
-///     the UDP channel pipeline.
+/// - Parameter udpChannelInitializer: Called once the UDP channel is bound,
+///   before the `QUICHandler` is added. Use this to install handlers on
+///   the UDP channel pipeline.
 @available(anyAppleOS 27, *)
 func createClientChannel(
     eventLoopGroup: any EventLoopGroup,
@@ -90,7 +85,6 @@ func createClientChannel(
     logger: Logger,
     maxDatagramFrameSize: Int = 65535,
     initialPacketSize: Int = 1200,
-    driver: QUICConnectionDriver = .default,
     udpChannelInitializer: @Sendable @escaping (any Channel) throws -> Void = { _ in }
 ) -> EventLoopFuture<any Channel> {
     var quicConfiguration = QUICConfiguration.forClient(
@@ -107,7 +101,6 @@ func createClientChannel(
         host: host,
         port: port,
         quicConfiguration: quicConfiguration,
-        driver: driver,
         logger: logger,
         udpChannelInitializer: udpChannelInitializer,
         inboundConnectionInitializer: { _, _ in fatalError() },
@@ -122,7 +115,6 @@ private func createQUICChannel(
     host: String,
     port: Int,
     quicConfiguration: QUICConfiguration,
-    driver: QUICConnectionDriver,
     logger: Logger,
     udpChannelInitializer: @Sendable @escaping (any Channel) throws -> Void,
     inboundConnectionInitializer:
@@ -145,7 +137,6 @@ private func createQUICChannel(
                 inboundStreamInitializer: inboundStreamInitializer,
                 noMoreConnections: noMoreConnections
             )
-            quicHandler.connectionDriver = driver
             try channel.pipeline.syncOperations.addHandler(quicHandler)
             return channel
         }

@@ -189,8 +189,10 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
         return configuration
     }()
 
+    #if DEBUG  // `_forTesting_driver` is debug only.
     // The drivers of the server's connections, in the order they were made.
     let serverDrivers = NIOLockedValueBox<[QUICConnectionDriver?]>([])
+    #endif
     let serverChannel = try await DatagramBootstrap(group: eventLoopGroup)
         .channelOption(ChannelOptions.maxMessagesPerRead, value: 32)
         .bind(host: host, port: 0)
@@ -202,8 +204,10 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
                 authenticator: nil,
                 logger: Logger(label: "Server"),
                 makeConsumer: { connection in
+                    #if DEBUG
                     let driver = (connection.channel as? QUICConnectionChannel<Server>)?._forTesting_driver
                     serverDrivers.withLockedValue { $0.append(driver) }
+                    #endif
                     return makeServerConsumer(connection)
                 }
             )
@@ -250,11 +254,13 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
             }
             .get()
 
+        #if DEBUG
         // Each side runs on the driver the test asked for; a connection that fell back to another
         // driver would test the wrong thing.
         #expect((clientConnection.channel as? QUICConnectionChannel<Client>)?._forTesting_driver == drivers.client)
         let madeServerDrivers = serverDrivers.withLockedValue { $0 }
         #expect(!madeServerDrivers.isEmpty && madeServerDrivers.allSatisfy { $0 == drivers.server })
+        #endif
 
         return ConsumerPair(
             clientConnection: clientConnection,
