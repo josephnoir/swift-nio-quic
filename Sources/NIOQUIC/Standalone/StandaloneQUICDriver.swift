@@ -92,11 +92,17 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     #if DEBUG
     /// Runs when the driver is released, so tests can check nothing keeps it alive.
     var _forTesting_onDeinit: (() -> Void)?
+    #endif
 
     deinit {
+        // `dropChannelReferences()` finalized them if the channel was made: a frame traps if it's
+        // released unfinalized.
+        self.inbound.finalizeAllFramesAsFailed()
+        self.coalescer.finalizeAllFramesAsFailed()
+        #if DEBUG
         self._forTesting_onDeinit?()
+        #endif
     }
-    #endif
 
     private init(
         connection: consuming StandaloneQUICConnection,
