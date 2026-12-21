@@ -1043,17 +1043,6 @@ struct StreamTableTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all)
     func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: DriverPairing) async throws {
-        try await withKnownIssue("The standalone driver sends no datagrams yet") {
-            try await Self.streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(drivers: drivers)
-        } when: {
-            drivers.involvesStandalone
-        }
-    }
-
-    @available(anyAppleOS 27, *)
-    private static func streamOpenedFromChannelReadCompleteIsVisitedWithoutAnotherDatagram(
-        drivers: DriverPairing
-    ) async throws {
         let opened = NIOLockedValueBox(Set<QUICStreamHandle>())
         let echoed = makePromise(of: Void.self, timeout: .seconds(10))
         let visitedInTime = makePromise(of: Bool.self, timeout: .seconds(10))
