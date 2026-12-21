@@ -98,6 +98,15 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
     /// Whether the channel is currently in a read loop.
     private var _inReadLoop: Bool
 
+    /// How many calls are using the stream table: a drain that visits its streams, and
+    /// `withStreams`. The lifecycle doesn't move while any is: going inactive closes every stream
+    /// into the consumer.
+    @usableFromInline
+    var _tableUses: Int
+
+    /// Whether a lifecycle transition waits for the stream table to be no longer in use.
+    private var _reconcileAfterTableUse: Bool
+
     /// A queue of streams pushed to the channel by the underlying connection. These are dequeued
     /// at the end of the parent channel's read loop (in `_parentChannelReadComplete`).
     private var _pendingStreams: Deque<(QUICStreamID, QUICChannelStreamHandler)>
@@ -163,6 +172,8 @@ final class QUICConnectionChannel<Consumer: QUICStreamConsumer & ~Copyable>: @un
         self._readyPromise = nil
         self._isAllowedToDrain = true
         self._inReadLoop = false
+        self._tableUses = 0
+        self._reconcileAfterTableUse = false
         self._pendingStreams = []
         self._datagramNegotiation = .waitingForPeerAdvertisement(earlyWrites: TinyArray())
         self._readDatagramsInThisTick = false
@@ -809,6 +820,13 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
     private func reconcileLifecycle() {
         self.eventLoop.assertInEventLoop()
 
+        if self._tableUses > 0 {
+            // Code that uses the stream table closed the connection, say a consumer from inside a
+            // visit. Going inactive closes every stream into the consumer, which that code holds.
+            self._reconcileAfterTableUse = true
+            return
+        }
+
         while let action = self._lifecycle.reconcile() {
             switch action {
             case .fireActive:
@@ -912,7 +930,19 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
         guard let table = self._table else { return nil }
 
         var streams = QUICStreams(table: table)
+        self._tableUses += 1
+        defer { self._tableUseEnded() }
         return try body(&streams)
+    }
+
+    /// Ends a use of the stream table, applying the lifecycle transition that waited for it.
+    @usableFromInline
+    func _tableUseEnded() {
+        self._tableUses -= 1
+        if self._tableUses == 0 && self._reconcileAfterTableUse {
+            self._reconcileAfterTableUse = false
+            self.reconcileLifecycle()
+        }
     }
 }
 
@@ -922,7 +952,9 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
         self.eventLoop.assertInEventLoop()
 
         if let table = self._table {
+            self._tableUses += 1
             table.drain(into: &self._consumer!)
+            self._tableUseEnded()
         }
     }
 

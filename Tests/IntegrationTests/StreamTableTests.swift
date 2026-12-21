@@ -937,6 +937,80 @@ struct StreamTableTests {
         }
     }
 
+    // MARK: - Closing from a visit
+
+    /// A consumer can close the connection from inside a visit. Going inactive, which closes every
+    /// stream into the consumer, waits until the visit is over.
+    @available(anyAppleOS 27, *)
+    @Test
+    func aConsumerClosesTheConnectionFromInsideAVisit() async throws {
+        let serverClosed = makePromise(of: Void.self, timeout: .seconds(10))
+        let serverConnection = NIOLockedValueBox<QUICStreamConnection<CallbackConsumer<ByteBuffer>>?>(nil)
+
+        let pair = try await makeConsumerPair(
+            makeClientConsumer: { _ in RecordConsumer(recording: StreamRecording()) },
+            makeServerConsumer: { (connection: QUICStreamConnection<CallbackConsumer<ByteBuffer>>) in
+                connection.channel.closeFuture.whenComplete { _ in serverClosed.succeed() }
+                serverConnection.withLockedValue { $0 = connection }
+                return CallbackConsumer(makeState: { ByteBuffer() }) { visit in
+                    if visit.events.contains(.opened), let connection = serverConnection.withLockedValue({ $0.take() })
+                    {
+                        connection.channel.close(promise: nil)
+                    }
+                }
+            }
+        )
+
+        do {
+            _ = try await pair.openClientStream(writing: ByteBuffer(string: "GET"), fin: true)
+            try await serverClosed.futureResult.get()
+            try await pair.close()
+        } catch {
+            try? await pair.close()
+            throw error
+        }
+    }
+
+    /// A consumer can close the connection from inside `withStreams`, while it holds a stream. The
+    /// streams close into the consumer once `withStreams` returns, not while it runs.
+    @available(anyAppleOS 27, *)
+    @Test
+    func aConsumerClosesTheConnectionFromInsideWithStream() async throws {
+        let insideWithStreams = NIOLockedValueBox(false)
+        let closedInsideWithStreams = NIOLockedValueBox(false)
+        let closed = makePromise(of: Void.self, timeout: .seconds(10))
+        let pair = try await makeConsumerPair(
+            makeClientConsumer: { _ in
+                CallbackConsumer(makeState: { ByteBuffer() }) { visit in
+                    if visit.events.contains(.closed) {
+                        closedInsideWithStreams.withLockedValue { $0 = insideWithStreams.withLockedValue { $0 } }
+                        closed.succeed()
+                    }
+                }
+            },
+            makeServerConsumer: { _ in EchoConsumer() }
+        )
+
+        do {
+            let handle = try await pair.openClientStream(state: ByteBuffer())
+            let connection = pair.clientConnection
+            try await connection.withStreams { streams in
+                streams.withStream(handle: handle) { stream, _ in
+                    insideWithStreams.withLockedValue { $0 = true }
+                    connection.channel.close(promise: nil)
+                    stream.write(ByteBuffer(string: "after the close"))
+                    insideWithStreams.withLockedValue { $0 = false }
+                }
+            }.get()
+            try await closed.futureResult.get()
+            #expect(!closedInsideWithStreams.withLockedValue { $0 })
+            try await pair.close()
+        } catch {
+            try? await pair.close()
+            throw error
+        }
+    }
+
     // MARK: - Draining
 
     @available(anyAppleOS 27, *)
