@@ -743,7 +743,10 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
 
         init(eventLoop: any EventLoop) {
             // Empty, so that it can be made off the event loop.
-            self.target = NIOLoopBoundBox.makeEmptyBox(valueType: StandaloneQUICDriver<Consumer>.self, eventLoop: eventLoop)
+            self.target = NIOLoopBoundBox.makeEmptyBox(
+                valueType: StandaloneQUICDriver<Consumer>.self,
+                eventLoop: eventLoop
+            )
             self.isRequested = Atomic(false)
             self.eventLoop = eventLoop
         }
