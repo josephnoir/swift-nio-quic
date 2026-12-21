@@ -37,12 +37,13 @@ struct ConsumerConnectionConfigurationTests {
     @available(anyAppleOS 27, *)
     private static func keepalivesHoldAnIdleConnectionOpen(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
+        // Whole seconds: the SwiftNetwork stack takes keep-alive intervals in seconds.
+        let configureClient: @Sendable (inout QUICConfiguration) -> Void = { $0.keepAliveInterval = .seconds(1) }
 
         try await withConsumerPair(
             maxIdleTimeout: .seconds(3),
             drivers: drivers,
-            // Whole seconds: the SwiftNetwork stack takes keep-alive intervals in seconds.
-            configureClient: { $0.keepAliveInterval = .seconds(1) },
+            configureClient: configureClient,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: NIOLockedValueBox([]))
         ) { pair in
@@ -66,10 +67,11 @@ struct ConsumerConnectionConfigurationTests {
     @Test(arguments: DriverPairing.all)
     func aClientForcingVersionNegotiationConnects(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
+        let configureClient: @Sendable (inout QUICConfiguration) -> Void = { $0.forceVersionNegotiation = true }
 
         try await withConsumerPair(
             drivers: drivers,
-            configureClient: { $0.forceVersionNegotiation = true },
+            configureClient: configureClient,
             client: RecordConsumer(recording: recording),
             server: EchoConsumer(failures: NIOLockedValueBox([]))
         ) { pair in
