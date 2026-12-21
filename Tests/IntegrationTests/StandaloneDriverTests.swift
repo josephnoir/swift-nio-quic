@@ -43,12 +43,15 @@ struct StandaloneDriverTests {
         let clientReleased = makePromise(of: Void.self, timeout: .seconds(10))
         let serverReleased = makePromise(of: Void.self, timeout: .seconds(10))
         let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
+        let captureConnection: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            serverConnection.withLockedValue { $0 = connection }
+        }
 
         try await withConsumerPair(
             drivers: DriverPairing(client: .standalone, server: .standalone),
             client: RecordConsumer(recording: StreamRecording()),
             server: EchoConsumer(),
-            onServerConnection: { connection in serverConnection.withLockedValue { $0 = connection } }
+            onServerConnection: captureConnection
         ) { pair in
             // Both tables run a stream before the close.
             _ = try await pair.openClientStream(writing: ByteBuffer(string: "GET"), fin: true)

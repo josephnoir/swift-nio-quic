@@ -249,7 +249,10 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                 return logger
             }()
             let quicConnection: CreatedConnection
-            switch self.connectionDriver.resolved(for: self.quicConfiguration, usesStreamTable: self.makeConsumer != nil) {
+            switch self.connectionDriver.resolved(
+                for: self.quicConfiguration,
+                usesStreamTable: self.makeConsumer != nil
+            ) {
             case .swiftNetwork:
                 // The context is set when the channel becomes active so force unwrapping is okay here
                 quicConnection = .swiftNetwork(
