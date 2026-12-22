@@ -231,6 +231,94 @@ struct StreamTableDatagramTests {
         }
     }
 
+    /// Datagrams that arrive together are read one after the other, even when a read writes and
+    /// flushes: a flush delivers only what it caused before it returns.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func datagramsReadTogetherAreReadOneAfterTheOther(drivers: DriverPairing) async throws {
+        let count = 20
+        let allEchoed = makePromise(of: Void.self, timeout: .seconds(10))
+        let echoedCount = NIOLockedValueBox(0)
+        let deepestRead = NIOLockedValueBox(0)
+        let addEcho: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(FlushingDatagramEcho(deepestRead: deepestRead))
+        }
+        let onEcho: @Sendable (ByteBuffer) -> Void = { _ in
+            let echoed = echoedCount.withLockedValue { count in
+                count += 1
+                return count
+            }
+            if echoed == count {
+                allEchoed.succeed()
+            }
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            client: RecordConsumer(recording: StreamRecording()),
+            server: EchoConsumer(),
+            onServerConnection: addEcho
+        ) { pair in
+            let channel = pair.clientConnection.channel
+            try await channel.eventLoop.submit {
+                try channel.pipeline.syncOperations.addHandler(DatagramCapture(onDatagram: onEcho))
+            }.get()
+
+            // Written together, flushed once: they share a packet.
+            try await channel.eventLoop.submit {
+                for index in 0..<count {
+                    channel.write(ByteBuffer(string: "datagram \(index)"), promise: nil)
+                }
+                channel.flush()
+            }.get()
+            try await allEchoed.futureResult.get()
+        }
+
+        #expect(deepestRead.withLockedValue { $0 } == 1)
+    }
+
+    /// A datagram that was written but never flushed isn't sent, not even as the connection
+    /// closes.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func aDatagramThatIsNeverFlushedIsNotSent(drivers: DriverPairing) async throws {
+        let recording = StreamRecording()
+        let serverReceived = NIOLockedValueBox<[ByteBuffer]>([])
+        let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
+        let captureServerDatagrams: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(
+                DatagramCapture(onDatagram: { datagram in serverReceived.withLockedValue { $0.append(datagram) } })
+            )
+            serverConnection.withLockedValue { $0 = connection }
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            client: RecordConsumer(recording: recording),
+            server: EchoConsumer(),
+            onServerConnection: captureServerDatagrams
+        ) { pair in
+            let client = pair.clientConnection.channel
+            let server = try #require(serverConnection.withLockedValue { $0 }).channel
+            // The write completes as the connection takes the datagram, not as it sends it.
+            try await client.write(ByteBuffer(string: "never flushed")).get()
+
+            // A datagram sent as it was written would arrive before the stream's echo.
+            _ = try await pair.openClientStream(writing: ByteBuffer(string: "ping"), fin: true)
+            _ = await recording.visits(until: { visit in
+                if case .endOfStream = visit.readOutcome { return true }
+                return false
+            })
+            #expect(serverReceived.withLockedValue { $0 }.isEmpty)
+
+            // Closing drops it.
+            try await client.close()
+            let closed = try await trackChannelClose(of: server, within: .seconds(10))
+            #expect(closed)
+        }
+
+        #expect(serverReceived.withLockedValue { $0 }.isEmpty)
+    }
 }
 
 /// Opens a stream from inside the `channelRead` of the first datagram, and writes `request` on it.
@@ -268,6 +356,29 @@ private final class StreamOpeningDatagramReader: ChannelInboundHandler {
         } catch {
             self.opened.fail(error)
         }
+    }
+}
+
+/// Writes and flushes every datagram it reads back to the peer, from inside the `channelRead`, and
+/// records how deeply reads nested.
+@available(anyAppleOS 27, *)
+private final class FlushingDatagramEcho: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+
+    private let deepestRead: NIOLockedValueBox<Int>
+    private var depth = 0
+
+    init(deepestRead: NIOLockedValueBox<Int>) {
+        self.deepestRead = deepestRead
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        self.depth += 1
+        defer { self.depth -= 1 }
+        let depth = self.depth
+        self.deepestRead.withLockedValue { $0 = max($0, depth) }
+        context.writeAndFlush(data, promise: nil)
     }
 }
 
