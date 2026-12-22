@@ -1419,12 +1419,8 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
             let keepAliveInterval = newFlowHandler.keepAliveInterval.take(),
             let connectionMetadata = newFlowHandler.getConnectionMetadata(in: &eventContext)?.connectionMetadata
         {
-            // Whole seconds, as a stream handler sets it. The setter acquires the event context itself,
-            // so it runs once the context is released.
-            self.callouts.add(
-                .setKeepalive(connectionMetadata, seconds: UInt16(clamping: keepAliveInterval.components.seconds)),
-                in: &eventContext
-            )
+            // The setter acquires the event context itself, so it runs once the context is released.
+            self.callouts.add(.setKeepalive(connectionMetadata, interval: keepAliveInterval), in: &eventContext)
         }
 
         // Generate additional CIDs for the peer after handshake completes.
