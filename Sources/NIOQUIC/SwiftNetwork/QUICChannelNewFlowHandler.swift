@@ -67,9 +67,6 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
 
     private var datagramListener: BaseDatagramListenerLinkage
 
-    // Internal mutable state
-    var keepAliveInterval: Duration?
-
     /// The stream table inbound flows attach to, or nil if inbound streams become
     /// child channels.
     var streamTable: QUICStreamTable<Consumer>?
@@ -85,8 +82,7 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
         role: Role,
         streamListenerProtocol: BaseStreamListenerLinkage,
         datagramListenerProtocol: BaseDatagramListenerLinkage,
-        callouts: QUICCallouts,
-        keepAliveInterval: Duration? = nil
+        callouts: QUICCallouts
     ) {
         #if DEBUG
         assert(
@@ -102,7 +98,6 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
         self.logger = logger
         self.remoteAddress = remoteAddress
         self.context = parameters.context
-        self.keepAliveInterval = keepAliveInterval
         self.logPrefix = "[\(self.role.description)][NewFlowHandler]"
         self.localAddress = localAddress
         self.datagramListener = datagramListenerProtocol
@@ -252,7 +247,6 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
                 localAddress: self.localAddress,
                 connectionChannel: connectionChannel,
                 callouts: self.callouts,
-                keepAliveInterval: self.keepAliveInterval,
                 in: &eventContext
             )
 
@@ -265,10 +259,6 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
                 streamHandler.setNewFlowMetadata(metadata)
                 streamHandler.start(in: &eventContext)
                 self.connectionView.newInboundStream(streamHandler)
-
-                // For new inbound flows, only set the keep-alive interval once for the connection.
-                // That means only the first flow should send the interval into QUICChannelStreamHandler
-                self.keepAliveInterval = nil
             } catch {
                 self.log("Failed to attach new inbound flow: \(error)")
                 // The attach bound nothing to it, and nothing else will tear it down.

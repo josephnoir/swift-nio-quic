@@ -52,6 +52,7 @@ func makeClientAndServerPair(
     ),
     maxIdleTimeout: Duration = .milliseconds(5000),
     clientKeepAliveTime: Duration? = nil,
+    serverKeepAliveTime: Duration? = nil,
     extraClientALPNs: [String] = [],
     clientDebugChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil,
     clientConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
@@ -92,6 +93,7 @@ func makeClientAndServerPair(
             privateKeyPath: privateKeyPath.path,
             maxIdleTimeout: maxIdleTimeout,
             clientKeepAliveTime: clientKeepAliveTime,
+            serverKeepAliveTime: serverKeepAliveTime,
             extraClientALPNs: extraClientALPNs,
             clientDebugChannelInitializer: clientDebugChannelInitializer,
             clientConnectionIDGenerator: clientConnectionIDGenerator,
@@ -110,6 +112,7 @@ func makeClientAndServerPair(
             privateKeyPath: privateKeyPath.path,
             maxIdleTimeout: maxIdleTimeout,
             clientKeepAliveTime: clientKeepAliveTime,
+            serverKeepAliveTime: serverKeepAliveTime,
             serverMaxGracefulShutdownDuration: serverMaxGracefulShutdownDuration,
             serverInboundStreamChannelInitializer: serverInboundStreamChannelInitializer
         )
@@ -123,6 +126,7 @@ func makeMockClientAndServerPair(
     privateKeyPath: String,
     maxIdleTimeout: Duration = .milliseconds(5000),
     clientKeepAliveTime: Duration? = nil,
+    serverKeepAliveTime: Duration? = nil,
     extraClientALPNs: [String] = [],
     clientDebugChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil,
     serverMaxGracefulShutdownDuration: Duration? = .seconds(60),
@@ -161,6 +165,7 @@ func makeMockClientAndServerPair(
             applicationProtocols: ["http/0.9"]
         )
         serverConfiguration.maxGracefulShutdownDuration = serverMaxGracefulShutdownDuration
+        serverConfiguration.keepAliveInterval = serverKeepAliveTime
 
         let (quicHandler, connectionMultiplexer) = try QUICHandler.makeHandlerAndConnectionMultiplexer(
             channel: serverChannel,
@@ -213,6 +218,7 @@ func makeNetworkClientAndServerPair(
     privateKeyPath: String,
     maxIdleTimeout: Duration = .milliseconds(5000),
     clientKeepAliveTime: Duration? = nil,
+    serverKeepAliveTime: Duration? = nil,
     extraClientALPNs: [String] = [],
     clientDebugChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil,
     clientConnectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
@@ -235,6 +241,7 @@ func makeNetworkClientAndServerPair(
         host: host,
         publicKeyFilePath: publicKeyPath,
         privateKeyFilePath: privateKeyPath,
+        keepAliveTime: serverKeepAliveTime,
         connectionIDGenerator: serverConnectionIDGenerator,
         initialMaxData: initialMaxData,
         initialMaxStreamDataBidi: initialMaxStreamDataBidi,
@@ -325,6 +332,7 @@ private func setUpServerChannelAndConnectionMultiplexer(
     host: String,
     publicKeyFilePath: String,
     privateKeyFilePath: String,
+    keepAliveTime: Duration? = nil,
     connectionIDGenerator: any QUICConnectionID.Generator = QUICConnectionID.RandomGenerator(),
     initialMaxData: Int = 16_777_216,
     initialMaxStreamDataBidi: Int = 2_097_152,
@@ -356,6 +364,7 @@ private func setUpServerChannelAndConnectionMultiplexer(
                 quicConfiguration.initialMaxStreamDataBidiRemote = initialMaxStreamDataBidi
                 quicConfiguration.initialMaxStreamsBidi = initialMaxStreamsBidi
                 quicConfiguration.maxGracefulShutdownDuration = maximumGracefulShutdownDuration
+                quicConfiguration.keepAliveInterval = keepAliveTime
                 let (quicHandler, connectionMultiplexer) = try QUICHandler.makeHandlerAndConnectionMultiplexer(
                     channel: channel,
                     quicConfiguration: quicConfiguration,
