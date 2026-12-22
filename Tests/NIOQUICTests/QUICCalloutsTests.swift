@@ -249,19 +249,25 @@ struct QUICCalloutsTests {
         }
     }
 
-    /// SwiftNetwork gets the keep-alive interval as the seconds it was given. `UInt16.max` doesn't
-    /// stand for its default interval, and zero turns keep-alives off.
+    /// SwiftNetwork gets the keep-alive interval as it was given, sub-second parts included. Zero
+    /// turns keep-alives off, and so does a negative interval.
     @available(anyAppleOS 27, *)
-    @Test(arguments: [UInt16(0), 1, UInt16.max])
-    func theKeepAliveIntervalReachesSwiftNetworkAsGiven(seconds: UInt16) {
+    @Test(arguments: [
+        (Duration.zero, NetworkDuration.zero),
+        (.milliseconds(500), .milliseconds(500)),
+        (.milliseconds(1500), .milliseconds(1500)),
+        (.seconds(100_000), .seconds(100_000)),
+        (.seconds(-1), .zero),
+    ])
+    func theKeepAliveIntervalReachesSwiftNetworkAsGiven(interval: Duration, expected: NetworkDuration) {
         self.withCallouts { callouts, _, _, instance in
             let metadata = SwiftNetwork.QUICConnectionProtocol.QUICConnectionMetadata()
             var intervals: [NetworkDuration?] = []
             metadata.setKeepalive { intervals.append($0) }
             callouts.enter(as: instance) { eventContext in
-                callouts.add(.setKeepalive(metadata, seconds: seconds), in: &eventContext)
+                callouts.add(.setKeepalive(metadata, interval: interval), in: &eventContext)
             }
-            #expect(intervals == [.seconds(seconds)])
+            #expect(intervals == [expected])
             metadata.setKeepalive(handler: nil)
         }
     }
