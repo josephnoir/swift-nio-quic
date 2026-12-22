@@ -121,8 +121,8 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
     /// The connection's stream table, or nil if its streams are serviced as child
     /// channels.
     private(set) var streamTable: QUICStreamTable<Consumer>?
-    private var streamInputHandlers = QUICStreamIDDictionary<QUICChannelStreamHandler>()
-    private var pendingInitialClientStream: QUICChannelStreamHandler?
+    private var streamInputHandlers = QUICStreamIDDictionary<SwiftNetworkStreamChannel>()
+    private var pendingInitialClientStream: SwiftNetworkStreamChannel?
 
     /// The connection's datagram (RFC 9221) flow, attached in `start`, before the handshake.
     private var datagramTransport: DatagramTransport?
@@ -199,8 +199,8 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
     /// Outbound stream creation is sometimes blocked on stream allowances. While waiting for Swift QUIC to create
     /// the stream the completion must be stored so it can be invoked once the stream ID is assigned.
     private struct PendingStreamData {
-        let streamHandler: QUICChannelStreamHandler
-        let onStreamReady: (Result<(streamID: QUICStreamID, handler: QUICChannelStreamHandler), any Error>) -> Void
+        let streamHandler: SwiftNetworkStreamChannel
+        let onStreamReady: (Result<(streamID: QUICStreamID, handler: SwiftNetworkStreamChannel), any Error>) -> Void
     }
 
     /// Maps a temporary ID to the data required for its initialization.
@@ -444,7 +444,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         switch mode {
         case .client where !usesStreamTable:
             let streamID = QUICStreamID(rawValue: 0)
-            let streamHandler = QUICChannelStreamHandler(
+            let streamHandler = SwiftNetworkStreamChannel(
                 role: .client,
                 local: localEndpoint,
                 remote: remoteEndpoint,
@@ -603,7 +603,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         streamType: QUICStreamType,
         connectionChannel: any Channel,
         onStreamReady:
-            @escaping (Result<(streamID: QUICStreamID, handler: QUICChannelStreamHandler), any Error>) -> Void
+            @escaping (Result<(streamID: QUICStreamID, handler: SwiftNetworkStreamChannel), any Error>) -> Void
     ) throws {
         // Once torn down, the QUIC instance a new stream would attach to may be released.
         if self.connectionNewFlowHandler == nil {
@@ -683,7 +683,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         let remoteEndpoint = self.activePath.remoteAddress.toEndpoint()
 
         guard
-            let streamHandler = QUICChannelStreamHandler(
+            let streamHandler = SwiftNetworkStreamChannel(
                 role: self.role,
                 local: localEndpoint,
                 remote: remoteEndpoint,
@@ -786,8 +786,8 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
     private func finishOutboundStreamSetup(
         temporaryID: OpaqueIDGenerator<UInt64>.ID,
         streamID: QUICStreamID,
-        streamHandler: QUICChannelStreamHandler,
-        onStreamReady: (Result<(streamID: QUICStreamID, handler: QUICChannelStreamHandler), any Error>) -> Void
+        streamHandler: SwiftNetworkStreamChannel,
+        onStreamReady: (Result<(streamID: QUICStreamID, handler: SwiftNetworkStreamChannel), any Error>) -> Void
     ) {
         // This should be true. Either we arrive here throught he connected callback,
         // which schedules this on the event loop or through the fast path, which
@@ -825,7 +825,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         }
 
         let handler = self.callouts.enter(as: newFlowHandler) { eventContext in
-            QUICChannelStreamHandler(
+            SwiftNetworkStreamChannel(
                 role: self.role,
                 parameters: self.swiftNetworkParameters,
                 streamID: streamID,
@@ -1044,7 +1044,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         self.streamInputHandlers.removeValue(forID: streamID) != nil
     }
 
-    func streamInputHandler(streamID: QUICStreamID) -> QUICChannelStreamHandler? {
+    func streamInputHandler(streamID: QUICStreamID) -> SwiftNetworkStreamChannel? {
         self.streamInputHandlers[streamID]
     }
 
@@ -1563,7 +1563,7 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
     ///  * The connection channel harvests newlyConnectedStreamIDs() and creates a new server stream channel
     ///  * When the new server stream channel is created markServerStreamInputReady is called and marks the stream as readable.
     ///
-    private func newFlowHandlerAddNewStream(streamHandler: QUICChannelStreamHandler) {
+    private func newFlowHandlerAddNewStream(streamHandler: SwiftNetworkStreamChannel) {
         // Set stream-specific disconnected event handler (similar to client-side in addNewStreamInputHandler)
         if let streamID = streamHandler.streamID {
             streamHandler.setDisconnectedEventHandler { _ in
@@ -1977,7 +1977,7 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
             self.connection.handleConnectionDisconnected(error: error, in: &eventContext)
         }
 
-        func newInboundStream(_ handler: QUICChannelStreamHandler) {
+        func newInboundStream(_ handler: SwiftNetworkStreamChannel) {
             self.connection.newFlowHandlerAddNewStream(streamHandler: handler)
         }
 

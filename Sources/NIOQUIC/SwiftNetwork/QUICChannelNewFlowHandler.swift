@@ -238,7 +238,7 @@ final class QUICChannelNewFlowHandler<Consumer: QUICStreamConsumer & ~Copyable>:
             )
         } else if let connectionChannel = self.connectionChannel {
             // Registers as it's created.
-            let streamHandler = QUICChannelStreamHandler(
+            let streamHandler = SwiftNetworkStreamChannel(
                 role: self.role,
                 parameters: self.parameters,
                 streamID: QUICStreamID(rawValue: inputHandlerStreamID),
