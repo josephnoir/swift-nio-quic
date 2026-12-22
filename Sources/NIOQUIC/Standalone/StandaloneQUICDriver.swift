@@ -96,7 +96,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The connection's timer: when it's armed for, and its handle.
     private var timer: (deadline: NIODeadline, callback: NIOScheduledCallback)?
 
-    /// Wakes the driver when the connection asks for a turn from another thread.
+    /// Gives the connection the turns it asks for, on the next tick: to run what a call queued to
+    /// run later, say its next burst of packets, or what another thread queued.
     private let wakeup: Wakeup
 
     #if DEBUG
@@ -398,8 +399,12 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if self.channelView == nil {
             return  // The drain closed the channel.
         }
-        self.advanceClock()
-        self.environment.turn()
+        self.wakeup.holdingRequests {
+            self.advanceClock()
+            self.environment.turn()
+        } hasWork: {
+            self.environment.needsAsync
+        }
         let outcome = self.processEvents()
         self.rescheduleTimer()
         self.drainAndReconcileIfNeeded(after: outcome)
@@ -429,7 +434,11 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     fileprivate func timerFired() {
         self.timer = nil
-        self.environment.turn(now: Self.instant(for: self.eventLoop.now))
+        self.wakeup.holdingRequests {
+            self.environment.turn(now: Self.instant(for: self.eventLoop.now))
+        } hasWork: {
+            self.environment.needsAsync
+        }
         let outcome = self.processEvents()
         self.rescheduleTimer()
         self.drainAndReconcileIfNeeded(after: outcome)
@@ -1044,6 +1053,28 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
             self.eventLoop.execute {
                 self.isRequested.store(false, ordering: .releasing)
                 self.target.value?.workAvailable()
+            }
+        }
+
+        /// Runs `turn`, a turn of the driver's own, with requests held: a turn runs work until none
+        /// is left, so the requests its work makes need no turn after it.
+        ///
+        /// - Parameters:
+        ///   - turn: The turn.
+        ///   - hasWork: Whether work is queued, checked after `turn` for work another thread queued.
+        func holdingRequests(_ turn: () -> Void, hasWork: () -> Bool) {
+            if self.isRequested.exchange(true, ordering: .acquiringAndReleasing) {
+                // A turn is already on its way, and runs what this one leaves.
+                turn()
+                return
+            }
+            turn()
+            // Another thread may have queued work after the turn's last run, and found requests
+            // held. `hasWork` reads the queue under the lock that thread queued under: either it
+            // sees the work, or the thread's request came after this store and went through.
+            self.isRequested.store(false, ordering: .releasing)
+            if hasWork() {
+                self.request()
             }
         }
     }
