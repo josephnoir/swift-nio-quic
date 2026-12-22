@@ -120,8 +120,9 @@ func withConsumerPair<
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
     drivers: DriverPairing = .default,
-    configureClient: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
-    configureServer: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
+    configureClient: (inout QUICConfiguration) -> Void = { _ in },
+    configureServer: (inout QUICConfiguration) -> Void = { _ in },
+    prepareClientChannel: @escaping @Sendable (_ channel: any Channel) throws -> Void = { _ in },
     client: Client,
     server: Server,
     onServerConnection: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Void = { _ in },
@@ -136,6 +137,7 @@ func withConsumerPair<
         drivers: drivers,
         configureClient: configureClient,
         configureServer: configureServer,
+        prepareClientChannel: prepareClientChannel,
         makeClientConsumer: { _ in client },
         makeServerConsumer: { connection in
             onServerConnection(connection)
@@ -161,8 +163,9 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
     initialMaxStreamsBidi: Int = 8,
     initialMaxStreamsUni: Int = 8,
     drivers: DriverPairing = .default,
-    configureClient: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
-    configureServer: @escaping @Sendable (inout QUICConfiguration) -> Void = { _ in },
+    configureClient: (inout QUICConfiguration) -> Void = { _ in },
+    configureServer: (inout QUICConfiguration) -> Void = { _ in },
+    prepareClientChannel: @escaping @Sendable (_ channel: any Channel) throws -> Void = { _ in },
     makeClientConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Client>) -> Client,
     makeServerConsumer: @escaping @Sendable (_ connection: QUICStreamConnection<Server>) -> Server
 ) async throws -> ConsumerPair<Client, Server> {
@@ -234,6 +237,8 @@ func makeConsumerPair<Client: QUICStreamConsumer, Server: QUICStreamConsumer>(
             .channelOption(ChannelOptions.maxMessagesPerRead, value: 32)
             .bind(host: host, port: 0)
             .flatMapThrowing { channel -> (any Channel) in
+                // Handlers added here see the client's datagrams before its QUICHandler does.
+                try prepareClientChannel(channel)
                 let handler = QUICHandler<Client>(
                     channel: channel,
                     quicConfiguration: clientConfiguration,
