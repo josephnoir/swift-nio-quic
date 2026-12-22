@@ -12,9 +12,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if DEBUG  // These tests rely on debug only API.
-
-import Foundation
 import Logging
 import NIOConcurrencyHelpers
 import NIOCore
@@ -52,11 +49,16 @@ struct DriverPairing: Hashable, Sendable, CustomTestStringConvertible {
 private struct EchoServer: QUICStreamConsumer {
     typealias StreamState = ByteBuffer
 
+    /// Anything which went wrong while echoing. `Issue.record` can't be used from here: this runs on
+    /// an event loop thread, outside the test's task.
+    var failures: NIOLockedValueBox<[String]>
+
     func makeStreamState(_ stream: inout QUICStream<Self>) -> ByteBuffer {
         ByteBuffer()
     }
 
     mutating func processStreams(_ streams: inout QUICStreamIterator<Self>) {
+        let failures = self.failures
         while var visit = streams.next() {
             if !visit.events.contains(.readable) {
                 continue
@@ -69,8 +71,15 @@ private struct EchoServer: QUICStreamConsumer {
                     case .nothingAvailable:
                         break reading
                     case .endOfStream:
-                        stream.write(buffer)
-                        try? stream.flush(fin: true)
+                        // A stream is visited again once it has ended, as it closes.
+                        if stream.isSendOpen {
+                            stream.write(buffer)
+                            do {
+                                try stream.flush(fin: true)
+                            } catch {
+                                failures.withLockedValue { $0.append("flush: \(error)") }
+                            }
+                        }
                         break reading
                     }
                 }
@@ -79,19 +88,19 @@ private struct EchoServer: QUICStreamConsumer {
     }
 }
 
-/// Reports each stream's whole response.
+/// Succeeds `response` with the first stream's whole response.
 @available(anyAppleOS 27, *)
 private struct ResponseCollector: QUICStreamConsumer {
     typealias StreamState = ByteBuffer
 
-    let responses: AsyncStream<ByteBuffer>.Continuation
+    var response: EventLoopPromise<ByteBuffer>
 
     func makeStreamState(_ stream: inout QUICStream<Self>) -> ByteBuffer {
         ByteBuffer()
     }
 
     mutating func processStreams(_ streams: inout QUICStreamIterator<Self>) {
-        let responses = self.responses
+        let response = self.response
         while var visit = streams.next() {
             if !visit.events.contains(.readable) {
                 continue
@@ -104,7 +113,7 @@ private struct ResponseCollector: QUICStreamConsumer {
                     case .nothingAvailable:
                         break reading
                     case .endOfStream:
-                        responses.yield(buffer)
+                        response.succeed(buffer)
                         break reading
                     }
                 }
@@ -117,33 +126,65 @@ private struct ResponseCollector: QUICStreamConsumer {
 /// the server presents a chain, which the client verifies asynchronously through an ``AsyncVerifier``.
 @Suite(.timeLimit(.minutes(1)))
 struct StreamConsumerCertificateTests {
+    /// Where the client's verifier hands its result to the connection.
+    enum Delivery: CaseIterable, CustomTestStringConvertible {
+        /// On the connection's event loop, which the verifier hops to.
+        case onTheEventLoop
+        /// On the verifier's own thread, from which the connection hops to its event loop.
+        case onAnotherThread
+
+        var testDescription: String {
+            switch self {
+            case .onTheEventLoop: return "result on the event loop"
+            case .onAnotherThread: return "result on another thread"
+            }
+        }
+    }
+
     /// What a test saw of the connections it made.
     @available(anyAppleOS 27, *)
     private final class Observed: Sendable {
+        let serverFailures = NIOLockedValueBox<[String]>([])
         let serverDrivers = NIOLockedValueBox<[QUICConnectionDriver?]>([])
         let clientDrivers = NIOLockedValueBox<[QUICConnectionDriver?]>([])
     }
 
+    /// A client's UDP channel, and the response its first stream gets.
     @available(anyAppleOS 27, *)
-    private static func serverChannel(
+    private struct Client {
+        var channel: any Channel
+        var response: EventLoopPromise<ByteBuffer>
+    }
+
+    private struct TimedOut: Error {}
+
+    /// A promise that fails with ``TimedOut`` unless it's completed within `timeout`.
+    private static func makePromise<Value>(of: Value.Type, timeout: TimeAmount) -> EventLoopPromise<Value> {
+        let eventLoop = MultiThreadedEventLoopGroup.singleton.any()
+        let promise = eventLoop.makePromise(of: Value.self)
+        eventLoop.scheduleTask(in: timeout) { promise.fail(TimedOut()) }
+        return promise
+    }
+
+    /// Runs `body` with a server that presents `certificates`' chain, and closes it on every path.
+    @available(anyAppleOS 27, *)
+    private static func withServer<Result>(
         certificates: TestCertificates,
-        paths: TestCAFilePaths,
         driver: QUICConnectionDriver,
-        observed: Observed
-    ) async throws -> any Channel {
+        observed: Observed,
+        _ body: (_ server: any Channel) async throws -> Result
+    ) async throws -> Result {
+        // The handler takes the chain from the authenticator, not from files.
         let configuration = QUICConfiguration.forServer(
             serverName: certificates.leafName,
-            authenticationConfiguration: .x509Certificates(
-                certificateChainFilePath: paths.serverCertFilePath,
-                privateKeyFilePath: paths.serverPrivateKeyFilePath
-            ),
+            authenticationConfiguration: .x509Certificates(certificateChainFilePath: "", privateKeyFilePath: ""),
             applicationProtocols: ["echo"]
         )
         let authenticator = try Authenticator(
             certificates: [certificates.leafCert, certificates.intermediateCert],
             privateKey: certificates.leafKey
         )
-        return try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        let server = try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .bind(host: "127.0.0.1", port: 0)
             .flatMapThrowing { channel in
                 let handler = QUICHandler<EchoServer>(
@@ -153,9 +194,11 @@ struct StreamConsumerCertificateTests {
                     authenticator: authenticator,
                     logger: Logger(label: "Server"),
                     makeConsumer: { connection in
+                        #if DEBUG
                         let driver = (connection.channel as? QUICConnectionChannel<EchoServer>)?._forTesting_driver
                         observed.serverDrivers.withLockedValue { $0.append(driver) }
-                        return EchoServer()
+                        #endif
+                        return EchoServer(failures: observed.serverFailures)
                     }
                 )
                 handler.connectionDriver = driver
@@ -163,43 +206,61 @@ struct StreamConsumerCertificateTests {
                 return channel
             }
             .get()
+
+        do {
+            let result = try await body(server)
+            try await server.close()
+            return result
+        } catch {
+            try? await server.close()
+            throw error
+        }
     }
 
-    /// Connects trusting only `trustRoot`, sends `request` and returns the response, or `nil` if the
-    /// connection closed without one.
+    /// Runs `body` with a client whose connections trust only `trustRoot`, and closes it on every
+    /// path.
     ///
-    /// - Parameter released: Succeeded once a standalone client driver is released.
+    /// - Parameter released: Succeeded once the driver of a standalone client connection is
+    ///   released, or `nil`.
     @available(anyAppleOS 27, *)
-    private static func echo(
-        _ request: String,
-        to server: any Channel,
-        serverName: String,
+    private static func withClient<Result>(
         trustRoot: Certificate,
+        delivery: Delivery,
         driver: QUICConnectionDriver,
         observed: Observed,
-        released: EventLoopPromise<Void>? = nil
-    ) async throws -> String? {
-        let (responses, continuation) = AsyncStream<ByteBuffer>.makeStream()
+        released: EventLoopPromise<Void>?,
+        _ body: (_ client: Client) async throws -> Result
+    ) async throws -> Result {
+        let response = Self.makePromise(of: ByteBuffer.self, timeout: .seconds(10))
         let configuration = QUICConfiguration.forClient(
             verificationConfiguration: .x509Certificates(trustRootsFilePath: nil),
             applicationProtocols: ["echo"]
         )
-        let client = try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        let channel = try await DatagramBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .bind(host: "127.0.0.1", port: 0)
             .flatMapThrowing { channel in
+                let verifierEventLoop: (any EventLoop)?
+                switch delivery {
+                case .onTheEventLoop:
+                    verifierEventLoop = channel.eventLoop
+                case .onAnotherThread:
+                    verifierEventLoop = nil
+                }
                 let handler = QUICHandler<ResponseCollector>(
                     channel: channel,
                     quicConfiguration: configuration,
-                    asyncVerifier: try AsyncVerifier(trustRoots: [trustRoot], eventLoop: channel.eventLoop),
+                    asyncVerifier: try AsyncVerifier(trustRoots: [trustRoot], eventLoop: verifierEventLoop),
                     authenticator: nil,
                     logger: Logger(label: "Client"),
                     makeConsumer: { connection in
+                        #if DEBUG
                         let channel = connection.channel as? QUICConnectionChannel<ResponseCollector>
                         observed.clientDrivers.withLockedValue { $0.append(channel?._forTesting_driver) }
                         if let released {
                             channel?._forTesting_standaloneDriver?._forTesting_onDeinit = { released.succeed() }
                         }
-                        return ResponseCollector(responses: continuation)
+                        #endif
+                        return ResponseCollector(response: response)
                     }
                 )
                 handler.connectionDriver = driver
@@ -207,13 +268,31 @@ struct StreamConsumerCertificateTests {
                 return channel
             }
             .get()
-        defer { client.close(promise: nil) }
 
-        let connection = try await client.pipeline.handler(type: QUICHandler<ResponseCollector>.self)
-            .flatMap { $0.createOutboundConnection(serverName: serverName, remoteAddress: server.localAddress!) }
+        do {
+            let result = try await body(Client(channel: channel, response: response))
+            try await channel.close()
+            return result
+        } catch {
+            try? await channel.close()
+            throw error
+        }
+    }
+
+    /// Connects `client` to `server`, sends `request` and returns the response.
+    ///
+    /// - Throws: The connection's error if the handshake fails.
+    @available(anyAppleOS 27, *)
+    private static func echo(
+        _ request: String,
+        from client: Client,
+        to server: any Channel,
+        serverName: String
+    ) async throws -> String {
+        let remoteAddress = try #require(server.localAddress)
+        let connection = try await client.channel.pipeline.handler(type: QUICHandler<ResponseCollector>.self)
+            .flatMap { $0.createOutboundConnection(serverName: serverName, remoteAddress: remoteAddress) }
             .get()
-        // A failed handshake closes the connection channel: the response stream ends then.
-        connection.channel.closeFuture.whenComplete { _ in continuation.finish() }
         _ = try await connection.withStreams { streams in
             let handle = try streams.open(.clientInitiatedBidirectional, state: ByteBuffer())
             try streams.withStream(handle: handle) { stream, _ in
@@ -222,12 +301,10 @@ struct StreamConsumerCertificateTests {
             }
         }.get()
 
-        for await response in responses {
-            return String(buffer: response)
-        }
-        return nil
+        return String(buffer: try await client.response.futureResult.get())
     }
 
+    #if DEBUG
     @available(anyAppleOS 27, *)
     private static func expectDrivers(_ drivers: DriverPairing, observed: Observed) {
         let serverDrivers = observed.serverDrivers.withLockedValue { $0 }
@@ -235,100 +312,100 @@ struct StreamConsumerCertificateTests {
         #expect(!serverDrivers.isEmpty && serverDrivers.allSatisfy { $0 == drivers.server })
         #expect(clientDrivers == [drivers.client])
     }
+    #endif
 
     @available(anyAppleOS 27, *)
-    @Test(arguments: DriverPairing.all)
-    func aVerifiedServerEchoes(drivers: DriverPairing) async throws {
+    @Test(arguments: DriverPairing.all, Delivery.allCases)
+    func aVerifiedServerEchoes(drivers: DriverPairing, delivery: Delivery) async throws {
         let certificates = try TestCertificates()
-        // Each case writes its own files: the cases run in parallel.
-        let paths = try certificates.writeToTemp(fileTag: "aVerifiedServerEchoes-\(UUID())")
         let observed = Observed()
-        let server = try await Self.serverChannel(
+
+        let response = try await Self.withServer(
             certificates: certificates,
-            paths: paths,
             driver: drivers.server,
             observed: observed
-        )
-
-        let response = try await Self.echo(
-            "ping",
-            to: server,
-            serverName: certificates.leafName,
-            trustRoot: certificates.rootCert,
-            driver: drivers.client,
-            observed: observed
-        )
-        try await server.close()
+        ) { server in
+            try await Self.withClient(
+                trustRoot: certificates.rootCert,
+                delivery: delivery,
+                driver: drivers.client,
+                observed: observed,
+                released: nil
+            ) { client in
+                try await Self.echo("ping", from: client, to: server, serverName: certificates.leafName)
+            }
+        }
 
         #expect(response == "ping")
+        let serverFailures = observed.serverFailures.withLockedValue { $0 }
+        #expect(serverFailures.isEmpty, "\(serverFailures)")
+        #if DEBUG
         Self.expectDrivers(drivers, observed: observed)
+        #endif
     }
 
     @available(anyAppleOS 27, *)
-    @Test(arguments: DriverPairing.all)
-    func aServerWithAnUntrustedChainIsRejected(drivers: DriverPairing) async throws {
+    @Test(arguments: DriverPairing.all, Delivery.allCases)
+    func aServerWithAnUntrustedChainIsRejected(drivers: DriverPairing, delivery: Delivery) async throws {
         let certificates = try TestCertificates()
-        let paths = try certificates.writeToTemp(fileTag: "aServerWithAnUntrustedChainIsRejected-\(UUID())")
         let otherRoot = try TestCertificates().rootCert
         let observed = Observed()
-        let server = try await Self.serverChannel(
-            certificates: certificates,
-            paths: paths,
-            driver: drivers.server,
-            observed: observed
-        )
 
         // The client's verifier rejects the chain, which fails the handshake with a TLS alert
         // (RFC 9001 Section 4.8), and so the connection attempt.
-        let error = await #expect(throws: QUICConnectionError.self) {
-            try await Self.echo(
-                "ping",
-                to: server,
-                serverName: certificates.leafName,
+        let error = try await Self.withServer(
+            certificates: certificates,
+            driver: drivers.server,
+            observed: observed
+        ) { server in
+            try await Self.withClient(
                 trustRoot: otherRoot,
+                delivery: delivery,
                 driver: drivers.client,
-                observed: observed
-            )
+                observed: observed,
+                released: nil
+            ) { client in
+                await #expect(throws: QUICConnectionError.self) {
+                    try await Self.echo("ping", from: client, to: server, serverName: certificates.leafName)
+                }
+            }
         }
-        try await server.close()
 
         // A CRYPTO_ERROR (RFC 9000 Section 20.1), not some other failure such as a timeout.
         #expect(error?.isApplication == false)
         #expect(error.map { (0x100...0x1ff).contains($0.code) } == true, "\(String(describing: error))")
+        #if DEBUG
         Self.expectDrivers(drivers, observed: observed)
+        #endif
     }
 
-    /// The verification's result arrives on another thread and asks the driver for a turn: nothing
-    /// of that keeps the connection alive once it has failed and closed.
+    #if DEBUG  // `_forTesting_standaloneDriver` is debug only.
+    /// Nothing keeps a connection whose verification failed alive, not the verification's result
+    /// and the turn it asks the driver for, and not its handler: the client's UDP channel stays open
+    /// until the driver is released.
     @available(anyAppleOS 27, *)
-    @Test
-    func aConnectionWhoseVerificationFailedIsReleased() async throws {
+    @Test(arguments: Delivery.allCases)
+    func aConnectionWhoseVerificationFailedIsReleased(delivery: Delivery) async throws {
         let certificates = try TestCertificates()
-        let paths = try certificates.writeToTemp(fileTag: "aConnectionWhoseVerificationFailedIsReleased-\(UUID())")
+        let otherRoot = try TestCertificates().rootCert
         let observed = Observed()
-        let released = MultiThreadedEventLoopGroup.singleton.any().makePromise(of: Void.self)
-        let server = try await Self.serverChannel(
-            certificates: certificates,
-            paths: paths,
-            driver: .standalone,
-            observed: observed
-        )
+        let released = Self.makePromise(of: Void.self, timeout: .seconds(10))
 
-        await #expect(throws: QUICConnectionError.self) {
-            try await Self.echo(
-                "ping",
-                to: server,
-                serverName: certificates.leafName,
-                trustRoot: try TestCertificates().rootCert,
+        try await Self.withServer(certificates: certificates, driver: .standalone, observed: observed) { server in
+            try await Self.withClient(
+                trustRoot: otherRoot,
+                delivery: delivery,
                 driver: .standalone,
                 observed: observed,
                 released: released
-            )
+            ) { client in
+                await #expect(throws: QUICConnectionError.self) {
+                    try await Self.echo("ping", from: client, to: server, serverName: certificates.leafName)
+                }
+                Self.expectDrivers(DriverPairing(client: .standalone, server: .standalone), observed: observed)
+                try await released.futureResult.get()
+            }
         }
-        try await server.close()
-
-        try await released.futureResult.get()
     }
+    #endif
 }
-
-#endif  // DEBUG
