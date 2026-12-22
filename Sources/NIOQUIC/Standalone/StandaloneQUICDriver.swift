@@ -78,10 +78,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// flow has connected.
     private var flushedDatagramCount: Int
 
-    /// Whether a read loop is in progress: output goes out when it ends.
+    /// Whether a read loop is in progress: the connection batches its output, which goes out when
+    /// the loop ends.
     private var inReadLoop: Bool
-    /// Whether the connection was told that outbound data is batched.
-    private var batching: Bool
     /// Whether an output drain is scheduled for the next loop tick.
     private var drainScheduled: Bool
     /// Whether the connection queued output since the last drain.
@@ -145,7 +144,6 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.outboundDatagrams = FrameArray()
         self.flushedDatagramCount = 0
         self.inReadLoop = false
-        self.batching = false
         self.drainScheduled = false
         self.outputReady = false
         self.isProcessingEvents = false
@@ -373,7 +371,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     // MARK: - Driving
 
-    /// Takes the connection's events, and re-arms the timer.
+    /// Takes the connection's events, and re-arms the timer outside a read loop.
     ///
     /// What the call asked to run later waits for the next tick, through the wake-up, as on the
     /// SwiftNetwork stack: the connection ends a burst of packets that way, so that they're sent, and
@@ -690,7 +688,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if !self.inReadLoop {
             self.inReadLoop = true
             self.streamTable?.inReadLoop = true
-            self.setBatching(true)
+            // Batching keeps the connection from building (most) datagrams until the loop ends, so
+            // that the loop's writes are packed into as few datagrams as they fit. Starting a batch
+            // only marks the connection: there's nothing to take.
+            self.connection.applicationEvent(.outboundDataBatchStart)
         }
 
         var data = envelope.data
@@ -712,30 +713,17 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// Ends the read loop, which also hands the connection's batched output over to be sent.
     func exitReadLoop() {
-        let wasInReadLoop = self.inReadLoop
-        self.setBatching(false)
-        self.inReadLoop = false
-        self.streamTable?.inReadLoop = false
-        if wasInReadLoop {
-            self.rescheduleTimer()
-        }
-    }
-
-    private func setBatching(_ enabled: Bool) {
-        if self.batching == enabled {
+        if !self.inReadLoop {
             return
         }
-        self.batching = enabled
-        // Batching keeps the connection from building (most) datagrams until it ends, so that the
-        // read loop's writes are packed into as few datagrams as they fit.
-        if enabled {
-            // Starting a batch only marks the connection: there's nothing to take.
-            self.connection.applicationEvent(.outboundDataBatchStart)
-            return
-        }
+        // The batch ends inside the loop: the loop drains the output as it ends, and the timer is
+        // re-armed below.
         self.advanceClock()
         self.connection.applicationEvent(.outboundDataBatchEnd)
         self.afterCall()
+        self.inReadLoop = false
+        self.streamTable?.inReadLoop = false
+        self.rescheduleTimer()
     }
 
     /// Writes every datagram the connection queued to `transport`.
