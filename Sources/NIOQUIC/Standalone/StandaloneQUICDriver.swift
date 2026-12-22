@@ -27,7 +27,8 @@ import Synchronization
 /// fire, takes its events and its output, and arms one timer for the deadline it wants. Streams run
 /// on the connection's stream table, whose standalone backend calls into the driver.
 ///
-/// Every call into the connection is followed by ``afterCall()``. Taking the connection's events only
+/// Every call into the connection is followed by ``afterCall()``, except the start of a read loop's
+/// batch, which only marks the connection. Taking the connection's events only
 /// updates NIOQUIC's state: what the channel is told runs once they're taken, and the consumer runs
 /// from the table's visits. So code that calls back into the connection finds its events taken
 /// straight away.
@@ -354,10 +355,20 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         return .uptimeNanoseconds(UInt64(max(0, nanoseconds - 1)))
     }
 
-    /// Moves the connection's clock to the event loop's time. Call before every call into the
-    /// connection, so that it samples the time its input arrived at.
+    /// Moves the connection's clock to the event loop's time, so that it samples the time its input
+    /// arrived at.
     private func advanceClock() {
         self.environment.scheduler.advance(to: Self.instant(for: self.eventLoop.now))
+    }
+
+    /// Moves the connection's clock for a call outside a read loop. A read loop moves it as it hands
+    /// the connection its datagrams, and again as it ends, before the connection sends what the
+    /// loop batched: calls made meanwhile use that time.
+    private func advanceClockForCall() {
+        if self.inReadLoop {
+            return
+        }
+        self.advanceClock()
     }
 
     // MARK: - Driving
@@ -372,7 +383,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// when it ends.
     private func afterCall() {
         self.processEvents()
-        self.rescheduleTimer()
+        if !self.inReadLoop {
+            // A read loop re-arms the timer once, as it ends.
+            self.rescheduleTimer()
+        }
         self.scheduleOutputDrainIfNeeded()
     }
 
@@ -698,9 +712,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// Ends the read loop, which also hands the connection's batched output over to be sent.
     func exitReadLoop() {
+        let wasInReadLoop = self.inReadLoop
         self.setBatching(false)
         self.inReadLoop = false
         self.streamTable?.inReadLoop = false
+        if wasInReadLoop {
+            self.rescheduleTimer()
+        }
     }
 
     private func setBatching(_ enabled: Bool) {
@@ -710,8 +728,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.batching = enabled
         // Batching keeps the connection from building (most) datagrams until it ends, so that the
         // read loop's writes are packed into as few datagrams as they fit.
+        if enabled {
+            // Starting a batch only marks the connection: there's nothing to take.
+            self.connection.applicationEvent(.outboundDataBatchStart)
+            return
+        }
         self.advanceClock()
-        self.connection.applicationEvent(enabled ? .outboundDataBatchStart : .outboundDataBatchEnd)
+        self.connection.applicationEvent(.outboundDataBatchEnd)
         self.afterCall()
     }
 
@@ -758,7 +781,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             error = nil
         }
 
-        self.advanceClock()
+        self.advanceClockForCall()
         self.connection.disconnect(error: error)
         self.afterCall()
         return true
@@ -858,7 +881,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if !self.isDatagramFlowConnected || self.flushedDatagramCount == 0 {
             return  // Without a connected flow, they go out as it connects.
         }
-        self.advanceClock()
+        self.advanceClockForCall()
         self.sendFlushedDatagrams()
         self.afterCall()
     }
@@ -888,7 +911,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// Connects a stream the local peer opened. The stream gets its ID with the `connected` event,
     /// which is taken before this returns if the peer's limits allow the stream now.
     func connectStream(_ flow: StandaloneFlowID) {
-        self.advanceClock()
+        self.advanceClockForCall()
         self.connection.connect(flow: flow)
         self.afterCall()
     }
@@ -901,7 +924,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// Takes whatever the connection holds for the stream, or nothing.
     func receiveStreamData(_ flow: StandaloneFlowID) -> FrameArray {
-        self.advanceClock()
+        self.advanceClockForCall()
         let received: FrameArray?
         do throws(NetworkError) {
             received = try self.connection.receiveStreamData(flow: flow, minimumBytes: 1, maximumBytes: .max)
@@ -931,28 +954,28 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// Hands `frames` to the connection for the stream.
     func sendStreamData(_ frames: consuming FrameArray, on flow: StandaloneFlowID) throws {
-        self.advanceClock()
+        self.advanceClockForCall()
         defer { self.afterCall() }
         try self.connection.sendStreamData(flow: flow, frames, early: false)
     }
 
     /// Aborts the stream's receive side, which sends STOP\_SENDING.
     func abortInbound(_ flow: StandaloneFlowID, error: NetworkError?) {
-        self.advanceClock()
+        self.advanceClockForCall()
         try? self.connection.abortInbound(flow: flow, error: error)
         self.afterCall()
     }
 
     /// Aborts the stream's send side, which sends RESET\_STREAM.
     func abortOutbound(_ flow: StandaloneFlowID, error: NetworkError?) {
-        self.advanceClock()
+        self.advanceClockForCall()
         try? self.connection.abortOutbound(flow: flow, error: error)
         self.afterCall()
     }
 
     /// Disconnects the stream and releases its flow, after which it takes no calls.
     func closeStream(_ flow: StandaloneFlowID, error: NetworkError?) {
-        self.advanceClock()
+        self.advanceClockForCall()
         self.connection.disconnect(flow: flow, error: error)
         self.connection.teardown(flow: flow)
         self.afterCall()
@@ -963,7 +986,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if flows.isEmpty {
             return
         }
-        self.advanceClock()
+        self.advanceClockForCall()
         for flow in flows {
             self.connection.disconnect(flow: flow, error: error)
             self.connection.teardown(flow: flow)
