@@ -80,10 +80,10 @@ struct ConsumerConnectionConfigurationTests {
     func aClientForcingVersionNegotiationConnects(drivers: DriverPairing) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
-        let versionNegotiations = NIOLockedValueBox(0)
+        let recorder = PacketHeaderRecorderHandler()
         let configureClient: (inout QUICConfiguration) -> Void = { $0.forceVersionNegotiation = true }
         let prepareClientChannel: @Sendable (any Channel) throws -> Void = { channel in
-            try channel.pipeline.syncOperations.addHandler(VersionNegotiationCounter(count: versionNegotiations))
+            try channel.pipeline.syncOperations.addHandler(recorder)
         }
 
         try await withConsumerPair(
@@ -102,31 +102,8 @@ struct ConsumerConnectionConfigurationTests {
         }
 
         // The client was answered with Version Negotiation: it didn't start in a version the server
-        // speaks. A lost Initial may be answered more than once.
-        #expect(versionNegotiations.withLockedValue { $0 } > 0)
+        // speaks.
+        #expect(recorder.headers.withLockedValue { $0 }.contains { $0.type == .versionNegotiation })
         #expect(failures.withLockedValue { $0 }.isEmpty)
-    }
-}
-
-/// Counts the Version Negotiation packets a channel reads, and passes every datagram on.
-private final class VersionNegotiationCounter: ChannelInboundHandler {
-    typealias InboundIn = AddressedEnvelope<ByteBuffer>
-    typealias InboundOut = AddressedEnvelope<ByteBuffer>
-
-    private let count: NIOLockedValueBox<Int>
-
-    init(count: NIOLockedValueBox<Int>) {
-        self.count = count
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let datagram = self.unwrapInboundIn(data).data
-        // A long header with version 0 (RFC 9000, Section 17.2.1).
-        if let firstByte = datagram.getInteger(at: datagram.readerIndex, as: UInt8.self), firstByte & 0x80 != 0,
-            datagram.getInteger(at: datagram.readerIndex + 1, as: UInt32.self) == 0
-        {
-            self.count.withLockedValue { $0 += 1 }
-        }
-        context.fireChannelRead(data)
     }
 }
