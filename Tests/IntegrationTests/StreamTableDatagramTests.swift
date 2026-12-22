@@ -78,14 +78,20 @@ struct StreamTableDatagramTests {
             onServerConnection: addEcho
         ) { pair in
             let connection = pair.clientConnection
+            let opened = makePromise(of: Void.self, timeout: .seconds(10))
             try await connection.eventLoop.submit {
                 try connection.channel.pipeline.syncOperations.addHandler(
-                    StreamOpeningDatagramReader(connection: connection, request: ByteBuffer(string: "GET"))
+                    StreamOpeningDatagramReader(
+                        connection: connection,
+                        request: ByteBuffer(string: "GET"),
+                        opened: opened
+                    )
                 )
             }.get()
 
             // The server echoes the datagram, and the client opens the stream as the echo arrives.
             try await connection.channel.writeAndFlush(ByteBuffer(string: "open a stream"))
+            try await opened.futureResult.get()
             let visits = await recording.visits(until: { visit in
                 if case .endOfStream = visit.readOutcome { return true }
                 return false
@@ -137,8 +143,16 @@ struct StreamTableDatagramTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all, Side.allCases)
     func aSideThatAcceptsNoDatagramsSendsButIsSentNone(drivers: DriverPairing, refuser: Side) async throws {
-        let clientReceived = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
-        let serverReceived = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        // What the accepting side received, and anything the refusing side did.
+        let received = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let refuserReceived = NIOLockedValueBox<[ByteBuffer]>([])
+        let onDatagram: @Sendable (Side, ByteBuffer) -> Void = { side, datagram in
+            if side == refuser {
+                refuserReceived.withLockedValue { $0.append(datagram) }
+            } else {
+                received.succeed(datagram)
+            }
+        }
         let serverConnection = NIOLockedValueBox<QUICStreamConnection<EchoConsumer>?>(nil)
         let configureClient: (inout QUICConfiguration) -> Void = {
             if refuser == .client { $0.maxDatagramFrameSize = 0 }
@@ -148,7 +162,7 @@ struct StreamTableDatagramTests {
         }
         let captureServerDatagrams: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
             try! connection.channel.pipeline.syncOperations.addHandler(
-                DatagramCapture(onDatagram: { serverReceived.succeed($0) })
+                DatagramCapture(onDatagram: { onDatagram(.server, $0) })
             )
             serverConnection.withLockedValue { $0 = connection }
         }
@@ -164,14 +178,12 @@ struct StreamTableDatagramTests {
             let client = pair.clientConnection.channel
             try await client.eventLoop.submit {
                 try client.pipeline.syncOperations.addHandler(
-                    DatagramCapture(onDatagram: { clientReceived.succeed($0) })
+                    DatagramCapture(onDatagram: { onDatagram(.client, $0) })
                 )
             }.get()
             let server = try #require(serverConnection.withLockedValue { $0 }).channel
 
-            let (sender, receiver, received) =
-                refuser == .client
-                ? (client, server, serverReceived) : (server, client, clientReceived)
+            let (sender, receiver) = refuser == .client ? (client, server) : (server, client)
 
             // A write completes once the handshake has told the writer the peer's limit.
             await #expect(throws: QUICError.peerDoesNotAcceptDatagrams) {
@@ -183,21 +195,59 @@ struct StreamTableDatagramTests {
             #expect(client.isActive)
             #expect(server.isActive)
         }
+
+        #expect(refuserReceived.withLockedValue { $0 }.isEmpty)
     }
+
+    /// A side writes only datagrams that fit the peer's `maxDatagramFrameSize`, as the peer
+    /// advertised it.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all)
+    func aDatagramLargerThanThePeerAcceptsIsRefused(drivers: DriverPairing) async throws {
+        let echoed = makePromise(of: ByteBuffer.self, timeout: .seconds(10))
+        let configureServer: (inout QUICConfiguration) -> Void = { $0.maxDatagramFrameSize = 256 }
+        let addEcho: @Sendable (QUICStreamConnection<EchoConsumer>) -> Void = { connection in
+            try! connection.channel.pipeline.syncOperations.addHandler(DatagramEcho())
+        }
+
+        try await withConsumerPair(
+            drivers: drivers,
+            configureServer: configureServer,
+            client: RecordConsumer(recording: StreamRecording()),
+            server: EchoConsumer(),
+            onServerConnection: addEcho
+        ) { pair in
+            let channel = pair.clientConnection.channel
+            try await channel.eventLoop.submit {
+                try channel.pipeline.syncOperations.addHandler(DatagramCapture(onDatagram: { echoed.succeed($0) }))
+            }.get()
+
+            await #expect(throws: QUICError.datagramTooLarge) {
+                try await channel.writeAndFlush(ByteBuffer(repeating: 1, count: 300))
+            }
+            let fits = ByteBuffer(repeating: 2, count: 100)
+            try await channel.writeAndFlush(fits)
+            #expect(try await echoed.futureResult.get() == fits)
+        }
+    }
+
 }
 
 /// Opens a stream from inside the `channelRead` of the first datagram, and writes `request` on it.
+/// Completes `opened` with the outcome.
 @available(anyAppleOS 27, *)
 private final class StreamOpeningDatagramReader: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
     private let connection: QUICStreamConnection<RecordConsumer>
     private let request: ByteBuffer
+    private let opened: EventLoopPromise<Void>
     private var hasOpened = false
 
-    init(connection: QUICStreamConnection<RecordConsumer>, request: ByteBuffer) {
+    init(connection: QUICStreamConnection<RecordConsumer>, request: ByteBuffer, opened: EventLoopPromise<Void>) {
         self.connection = connection
         self.request = request
+        self.opened = opened
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -214,8 +264,9 @@ private final class StreamOpeningDatagramReader: ChannelInboundHandler {
                     try stream.flush(fin: true)
                 }
             }
+            self.opened.succeed()
         } catch {
-            context.fireErrorCaught(error)
+            self.opened.fail(error)
         }
     }
 }
