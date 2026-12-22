@@ -81,6 +81,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// Whether a read loop is in progress: the connection batches its output, which goes out when
     /// the loop ends.
     private var inReadLoop: Bool
+    /// Whether the read loop in progress moved the connection's clock as it handed over its
+    /// datagrams: calls made since use that time.
+    private var readLoopMovedClock: Bool
     /// Whether an output drain is scheduled for the next loop tick.
     private var drainScheduled: Bool
     /// Whether the connection queued output since the last drain.
@@ -144,6 +147,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.outboundDatagrams = FrameArray()
         self.flushedDatagramCount = 0
         self.inReadLoop = false
+        self.readLoopMovedClock = false
         self.drainScheduled = false
         self.outputReady = false
         self.isProcessingEvents = false
@@ -359,11 +363,15 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.environment.scheduler.advance(to: Self.instant(for: self.eventLoop.now))
     }
 
-    /// Moves the connection's clock for a call outside a read loop. A read loop moves it as it hands
-    /// the connection its datagrams, and again as it ends, before the connection sends what the
-    /// loop batched: calls made meanwhile use that time.
+    /// Moves the connection's clock for a call, unless the read loop in progress has. A read loop
+    /// moves it as it hands the connection its datagrams, and again as it ends, before the
+    /// connection sends what the loop batched: calls made in between use that time.
+    ///
+    /// A call made before the loop hands its datagrams over moves the clock itself: the connection's
+    /// clock is where its last call left it, which may be long ago. Such a call comes from another
+    /// connection's read loop on the same handler, since the handler ends those one by one.
     private func advanceClockForCall() {
-        if self.inReadLoop {
+        if self.readLoopMovedClock {
             return
         }
         self.advanceClock()
@@ -707,6 +715,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             return
         }
         self.advanceClock()
+        self.readLoopMovedClock = true
         self.connection.receiveFromBelow(path: self.connection.primaryPath, self.inbound.drainArray())
         self.afterCall()
     }
@@ -722,6 +731,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.connection.applicationEvent(.outboundDataBatchEnd)
         self.afterCall()
         self.inReadLoop = false
+        self.readLoopMovedClock = false
         self.streamTable?.inReadLoop = false
         self.rescheduleTimer()
     }
