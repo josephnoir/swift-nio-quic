@@ -391,6 +391,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if !self.environment.needsAsync {
             return  // A turn since the request already ran the work.
         }
+        // A call outside a read loop asks for the turn while it runs, before it schedules the drain
+        // of its output: the drain comes after this. Send the output first, as on the SwiftNetwork
+        // stack, since the turn may build the next burst.
+        self.drainAndReconcileIfNeeded(didDeliver: false)
+        if self.channelView == nil {
+            return  // The drain closed the channel.
+        }
         self.advanceClock()
         self.environment.turn()
         let didDeliver = self.processEvents()
