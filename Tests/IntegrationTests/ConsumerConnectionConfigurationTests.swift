@@ -26,18 +26,6 @@ struct ConsumerConnectionConfigurationTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all, [Role.client, .server])
     func keepalivesHoldAnIdleConnectionOpen(drivers: DriverPairing, sender: Role) async throws {
-        try await withKnownIssue("The standalone driver sets no keep-alive interval yet") {
-            try await Self.keepalivesHoldAnIdleConnectionOpen(drivers: drivers, sender: sender)
-        } when: {
-            switch sender {
-            case .client: drivers.client == .standalone
-            case .server: drivers.server == .standalone
-            }
-        }
-    }
-
-    @available(anyAppleOS 27, *)
-    private static func keepalivesHoldAnIdleConnectionOpen(drivers: DriverPairing, sender: Role) async throws {
         let recording = StreamRecording()
         let failures = NIOLockedValueBox<[String]>([])
         // Below a second, which the SwiftNetwork stack once truncated to zero, turning keep-alives off.
@@ -71,6 +59,31 @@ struct ConsumerConnectionConfigurationTests {
         }
 
         #expect(failures.withLockedValue { $0 }.isEmpty)
+    }
+
+    /// A negative keep-alive interval turns keep-alives off, so the connection idles out.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: DriverPairing.all, [Role.client, .server])
+    func aNegativeKeepAliveIntervalSendsNoKeepalives(drivers: DriverPairing, sender: Role) async throws {
+        let interval = Duration.milliseconds(-500)
+        let configureClient: (inout QUICConfiguration) -> Void = { configuration in
+            if sender == .client { configuration.keepAliveInterval = interval }
+        }
+        let configureServer: (inout QUICConfiguration) -> Void = { configuration in
+            if sender == .server { configuration.keepAliveInterval = interval }
+        }
+
+        try await withConsumerPair(
+            maxIdleTimeout: .seconds(1),
+            drivers: drivers,
+            configureClient: configureClient,
+            configureServer: configureServer,
+            client: RecordConsumer(recording: StreamRecording()),
+            server: EchoConsumer()
+        ) { pair in
+            let closed = try await trackChannelClose(of: pair.clientConnection.channel, within: .seconds(10))
+            #expect(closed)
+        }
     }
 
     /// A client that starts with a version no one speaks gets Version Negotiation and connects in
