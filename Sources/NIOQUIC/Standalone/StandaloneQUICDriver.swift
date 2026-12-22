@@ -23,9 +23,9 @@ import Synchronization
 /// A QUIC connection driven through SwiftNetwork's `StandaloneQUICConnection`.
 ///
 /// The connection is a value this driver owns. Nothing else schedules for it: the driver hands it
-/// datagrams and the time, runs what it asks for (`turn`), takes its events and its output, and arms
-/// one timer for the deadline it wants. Streams run on the connection's stream table, whose
-/// standalone backend calls into the driver.
+/// datagrams and the time, runs what it asks for (`turn`) on the next tick and its timers when they
+/// fire, takes its events and its output, and arms one timer for the deadline it wants. Streams run
+/// on the connection's stream table, whose standalone backend calls into the driver.
 ///
 /// Every call into the connection is followed by ``afterCall()``. Taking the connection's events only
 /// updates NIOQUIC's state: what the channel is told runs once they're taken, and the consumer runs
@@ -361,12 +361,15 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     // MARK: - Driving
 
-    /// Runs what the connection asked for, takes its events, and re-arms the timer.
+    /// Takes the connection's events, and re-arms the timer.
+    ///
+    /// What the call asked to run later waits for the next tick, through the wake-up, as on the
+    /// SwiftNetwork stack: the connection ends a burst of packets that way, so that they're sent, and
+    /// ACKs read, before it builds the next. Timers that are due fire from the driver's timer.
     ///
     /// When the connection queued output outside a read loop, a drain is scheduled: a read loop drains
     /// when it ends.
     private func afterCall() {
-        self.environment.turn()
         self.processEvents()
         self.rescheduleTimer()
         self.scheduleOutputDrainIfNeeded()
@@ -386,7 +389,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The connection asked for a turn, possibly from another thread.
     fileprivate func workAvailable() {
         if !self.environment.needsAsync {
-            return  // A call since the request already ran the work.
+            return  // A turn since the request already ran the work.
         }
         self.advanceClock()
         self.environment.turn()
@@ -604,6 +607,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
                 let outcome = self.deliverToChannel()
                 self.drainAndReconcileIfNeeded(after: outcome)
             }
+        }
+        if self.environment.needsAsync {
+            // A wake-up requested before the driver was its target found no one to run the work.
+            self.wakeup.request()
         }
     }
 
