@@ -104,8 +104,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     #endif
     private var bufferedReadData: ByteBuffer = ByteBuffer()
     private var bufferedWriteData: TinyArray<ByteBuffer> = []
-    /// Stores as a UInt16 to reduce the memory footprint
-    private var _keepAliveInterval: UInt16? = nil
+    private var _keepAliveInterval: Duration? = nil
 
     /// A flag that is `true` when the downstream consumer has requested a read that has not yet been satisfied.
     ///
@@ -159,9 +158,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self._remoteAddress = remoteAddress
         self._localAddress = localAddress
         self.context = parameters.context
-        if let keepAlive = keepAliveInterval {
-            self._keepAliveInterval = UInt16(clamping: keepAlive.components.seconds)
-        }
+        self._keepAliveInterval = keepAliveInterval
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
         #endif
@@ -208,9 +205,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self._remoteAddress = remoteAddress
         self._localAddress = localAddress
         self.context = parameters.context
-        if let keepAlive = keepAliveInterval {
-            self._keepAliveInterval = UInt16(clamping: keepAlive.components.seconds)
-        }
+        self._keepAliveInterval = keepAliveInterval
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
         #endif
@@ -874,7 +869,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             log("setting keepalive interval")
             // The setter acquires the event context itself, so it runs once the context is released.
             // The connection unsets it when it closes.
-            self.callouts.add(.setKeepalive(connectionMetadata, seconds: keepAliveTime), in: &eventContext)
+            self.callouts.add(.setKeepalive(connectionMetadata, interval: keepAliveTime), in: &eventContext)
         }
 
         guard let rawStreamID = metadata.streamID else {

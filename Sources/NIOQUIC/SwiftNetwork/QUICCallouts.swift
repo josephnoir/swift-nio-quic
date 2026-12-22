@@ -184,9 +184,9 @@ enum QUICCallout {
     case completePromise(EventLoopPromise<Void>, Result<Void, any Error>)
     /// A call into the connection channel.
     case connection(any QUICConnectionCalloutTarget, QUICConnectionCallout)
-    /// Sets the QUIC connection's keep-alive interval, in seconds. The setter is a framework entry
-    /// point that acquires the event context itself.
-    case setKeepalive(SwiftNetwork.QUICConnectionProtocol.QUICConnectionMetadata, seconds: UInt16)
+    /// Sets the QUIC connection's keep-alive interval. The setter is a framework entry point that
+    /// acquires the event context itself.
+    case setKeepalive(SwiftNetwork.QUICConnectionProtocol.QUICConnectionMetadata, interval: Duration)
 
     func run(through callouts: QUICCallouts) {
         switch self {
@@ -210,10 +210,12 @@ enum QUICCallout {
             promise.completeWith(result)
         case .connection(let connection, let callout):
             connection.run(callout)
-        case .setKeepalive(let metadata, let seconds):
-            // Zero turns keep-alives off.
+        case .setKeepalive(let metadata, let interval):
+            // Zero turns keep-alives off. A negative interval would rearm the keep-alive timer at once,
+            // sending PINGs back to back, so it turns them off too.
+            let keepAlive = NetworkDuration(duration: max(interval, .zero))
             callouts.callFramework {
-                metadata.setKeepalive(keepAlive: .seconds(seconds))
+                metadata.setKeepalive(keepAlive: keepAlive)
             }
         }
     }
