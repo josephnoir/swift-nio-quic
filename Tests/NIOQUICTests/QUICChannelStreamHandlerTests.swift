@@ -469,7 +469,10 @@ struct QUICChannelStreamHandlerTests {
             let first = ByteBuffer(string: "first")
             let second = ByteBuffer(string: "second")
             streamChannel.callouts.enter(as: streamChannel) { eventContext in
-                streamChannel.callouts.add(.completePromise(promise, .success(())), in: &eventContext)
+                streamChannel.callouts.add(
+                    .stream(streamChannel, .completePromise(promise, .success(()))),
+                    in: &eventContext
+                )
                 streamChannel._testOnly_appendToBufferedReadData(first)
                 streamChannel.handleInboundDataAvailableEvent(for: InstanceIdentifier(), in: &eventContext)
                 streamChannel._testOnly_appendToBufferedReadData(second)
@@ -515,11 +518,11 @@ struct QUICChannelStreamHandlerTests {
             streamChannel.callouts.enter(as: streamChannel) { eventContext in
                 if closedFirst {
                     streamChannel.callouts.add(
-                        .streamClosed(streamChannel, promise: nil, error: nil),
+                        .stream(streamChannel, .closed(promise: nil, error: nil)),
                         in: &eventContext
                     )
                 }
-                streamChannel.callouts.add(.streamActive(streamChannel), in: &eventContext)
+                streamChannel.callouts.add(.stream(streamChannel, .active), in: &eventContext)
                 #expect(!streamChannel.isActive)
             }
 
@@ -646,7 +649,7 @@ struct QUICChannelStreamHandlerTests {
 }
 
 @available(anyAppleOS 27, *)
-extension QUICChannelStreamHandler {
+extension QUICChannelStreamHandler where Backend == SwiftNetworkStreamChannelBackend {
     /// Delivers the stack's inbound-data-available event the way the stack does: with the event
     /// context held, which this fabricates by entering as the handler, and the callouts it queues
     /// run once it's released.
@@ -670,7 +673,7 @@ extension QUICChannelStreamHandlerTests {
         streamID: UInt64 = 0,
         direction: QUICStreamDirection = .bidirectional,
         autoRead: Bool = true,
-        body: (QUICChannelStreamHandler) throws -> Void
+        body: (SwiftNetworkStreamChannel) throws -> Void
     ) throws {
         try Self.withServerConnectionAndStream(
             streamID: streamID,
@@ -685,7 +688,7 @@ extension QUICChannelStreamHandlerTests {
         streamID: UInt64 = 0,
         direction: QUICStreamDirection = .bidirectional,
         autoRead: Bool = true,
-        body: (SwiftNetworkQUICConnection<QUICStreamChannels>, QUICChannelStreamHandler) throws -> Void
+        body: (SwiftNetworkQUICConnection<QUICStreamChannels>, SwiftNetworkStreamChannel) throws -> Void
     ) throws {
         let testPrivateKeyPath = Bundle.module.url(forResource: "privateKey", withExtension: "der")!.path
         let testPublicKeyPath = Bundle.module.url(forResource: "publicKey", withExtension: "der")!.path

@@ -40,10 +40,11 @@ private enum LogLevel {
     case error
 }
 
-/// `QUICChannelStreamHandler` is the bridge between SwiftNetwork and our code on the application-side;
-/// one `QUICChannelStreamHandler` exists for each QUIC stream.
+/// `QUICChannelStreamHandler` is the bridge between a QUIC stream and the application: one exists
+/// for each stream that is a channel. `Backend` makes the calls on the stream and queues the
+/// pipeline events, for the driver that serves the connection.
 @available(anyAppleOS 27, *)
-final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked Sendable {
+final class QUICChannelStreamHandler<Backend: QUICStreamChannelBackend>: @unchecked Sendable {
 
     // MARK: Channel and ChannelCore conformanace
 
@@ -81,9 +82,8 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
 
     private let role: Role
     private let logger: Logger
-    /// The connection's queued callouts: the pipeline events and promise completions the stack's
-    /// events cause are queued there, and delivered once the event context is released.
-    let callouts: QUICCallouts
+    /// The backend's state.
+    var backend: Backend
     internal var identifier: InstanceIdentifier = InstanceIdentifier()
 
     internal var eventManager = ProtocolEventManager()
@@ -92,7 +92,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     internal var swiftNetworkStreamHandle: SwiftNetworkStreamHandle
 
     // Stream state machine (RFC 9000 Section 3 compliant)
-    internal var context: SwiftNetwork.NetworkContext
     internal var streamID: QUICStreamID?
 
     // MARK: Private mutable state
@@ -134,73 +133,25 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     /// Whether a `channelRead` of the buffered bytes is queued and not yet delivered.
     private var isReadQueued: Bool = false
 
-    private var originalMetadata: ProtocolMetadata<QUICProtocol>?
     private var connectedEventHandler: ((QUICStreamID?) -> Void)?
     private var disconnectedEventHandler: ((NetworkError?) -> Void)?
 
-    internal init(
+    init(
         role: Role,
-        parameters: Parameters,
         streamID: QUICStreamID?,
         logger: Logger,
         remoteAddress: SendableAddress,
         localAddress: SocketAddress?,
-        connectionChannel: any Channel,
-        callouts: QUICCallouts,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
-        self.role = role
-        self.streamID = streamID
-        self.logger = logger
-        self.callouts = callouts
-        self._remoteAddress = remoteAddress
-        self._localAddress = localAddress
-        self.context = parameters.context
-        #if DEBUG
-        self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
-        #endif
-        self.streamStateMachine = QUICStreamStateMachine()
-        self.pipelineStateMachine = QUICStreamPipelineStateMachine()
-        self.swiftNetworkStreamHandle = SwiftNetworkStreamHandle()
-
-        self.connectionChannel = connectionChannel
-        self.eventLoop = connectionChannel.eventLoop
-        self._isActive = Atomic(false)
-        self._isWritable = Atomic(true)
-        self._closePromise = connectionChannel.eventLoop.makePromise(of: Void.self)
-        self._pipeline = ChannelPipeline(channel: self)
-
-        self.identifier = InstanceIdentifier(eventManager: &self.eventManager, in: &eventContext)
-    }
-
-    internal init?(
-        role: Role,
-        local: Endpoint,
-        remote: Endpoint,
-        parameters: Parameters,
-        path: PathProperties,
-        streamID: QUICStreamID?,
-        logger: Logger,
-        remoteAddress: SendableAddress,
-        localAddress: SocketAddress?,
-        listenerProtocol: BaseStreamListenerLinkage,
         connectionChannel: (any Channel)?,
         eventLoop: any EventLoop,
-        callouts: QUICCallouts
+        backend: Backend
     ) {
-        #if DEBUG
-        assert(
-            !callouts.isInsideStack,
-            "QUICChannelStreamHandler attaches on construction, which requires that no event context is held"
-        )
-        #endif
         self.role = role
         self.streamID = streamID
         self.logger = logger
-        self.callouts = callouts
+        self.backend = backend
         self._remoteAddress = remoteAddress
         self._localAddress = localAddress
-        self.context = parameters.context
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
         #endif
@@ -213,28 +164,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self._isActive = Atomic(false)
         self._isWritable = Atomic(true)
         self._closePromise = eventLoop.makePromise(of: Void.self)
-
-        self.identifier = InstanceIdentifier(context: self.context, eventManager: &self.eventManager)
-        // Before attaching: the calls the attach queues run as it returns, and may reach the pipeline.
         self._pipeline = ChannelPipeline(channel: self)
-
-        do throws(NetworkError) {
-            try callouts.callFramework { () throws(NetworkError) in
-                try listenerProtocol.invokeAttachUpperProtocolToNewFlow(
-                    BaseInboundStreamLinkage(external: self),
-                    remote: remote,
-                    local: local,
-                    parameters: parameters,
-                    path: path
-                )
-            }
-        } catch {
-            self.log("Error attaching lower protocol: \(error)")
-            self.callouts.enter(as: self) { eventContext in
-                self.unregisterEventManager(in: &eventContext)
-            }
-            return nil
-        }
     }
 
     /// The stream direction based on the stream ID and the local peer's role.
@@ -316,12 +246,8 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         }
     }
 
-    // Event that signals that RESET_STREAM was received
-    internal func handleInboundAbortedEvent(
-        error: SwiftNetwork.NetworkError?,
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    /// The peer reset the stream: RESET\_STREAM.
+    internal func inboundAborted(error: NetworkError?, in eventContext: inout Backend.Context) {
         if let error, let applicationErrorCode = error.quicApplicationError, applicationErrorCode >= 0 {
             self.log("Received reset stream error", metadata: ["applicationErrorCode": "\(applicationErrorCode)"])
             // applicationErrorCode comes from the wire as a QUIC variable-length
@@ -349,7 +275,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     @inline(never)
     private func handleReceivedResetStream(
         applicationErrorCode errorCode: NIOQUICHelpers.QUICApplicationErrorCode,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) throws(QUICStreamStateMachine.InvalidTransition) {
         switch try self.streamStateMachine.receiveResetStream(
             applicationErrorCode: errorCode,
@@ -384,12 +310,8 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         }
     }
 
-    // Event that signals that STOP_SENDING was received
-    internal func handleOutboundAbortedEvent(
-        error: SwiftNetwork.NetworkError?,
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    /// The peer asked the stream to stop sending: STOP\_SENDING.
+    internal func outboundAborted(error: NetworkError?, in eventContext: inout Backend.Context) {
         if let error, let applicationErrorCode = error.quicApplicationError, applicationErrorCode >= 0 {
             self.log("Received stop sending error: \(applicationErrorCode)")
             // applicationErrorCode comes from the wire as a QUIC variable-length
@@ -403,7 +325,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
                 ) {
                 case .sendReset(let error):
                     if self.understandsStopSending {
-                        self.callouts.add(.streamStopSending(self, code: errorCode), in: &eventContext)
+                        Backend.deliver(.stopSending(code: errorCode), to: self, in: &eventContext)
                         if self.streamStateMachine.hasReceivedFin {
                             self.closeStream(
                                 mode: .closeOnly,
@@ -448,15 +370,10 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 
     // Send a STOP_SENDING frame to close the read (Note, this stream will receive a RESET_STREAM in return)
-    internal func abortInbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+    internal func abortInbound(error: NetworkError?, in eventContext: inout Backend.Context) {
         do throws(NetworkError) {
             self.log("abortInbound")
-            switch self.swiftNetworkStreamHandle.invokeAbortInbound() {
-            case .proceed(let linkage, let identifier):
-                try linkage.invokeAbortInbound(error: error, for: identifier, in: &eventContext)
-            case .ignore:
-                break
-            }
+            try Backend.abortInbound(self, error: error, in: &eventContext)
         } catch {
             self.log("Failed to abort inbound: \(error)")
             self.closeStream(mode: .disconnectOnly, error: error, promise: nil, in: &eventContext)
@@ -464,14 +381,9 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 
     // Send a RESET_STREAM frame to close the write
-    internal func abortOutbound(error: NetworkError?, in eventContext: inout NetworkContext.EventContext) {
+    internal func abortOutbound(error: NetworkError?, in eventContext: inout Backend.Context) {
         do throws(NetworkError) {
-            switch self.swiftNetworkStreamHandle.invokeAbortOutbound() {
-            case .proceed(let linkage, let identifier):
-                try linkage.invokeAbortOutbound(error: error, for: identifier, in: &eventContext)
-            case .ignore:
-                break
-            }
+            try Backend.abortOutbound(self, error: error, in: &eventContext)
         } catch {
             self.log("Failed to abort outbound: \(error)")
             self.closeStream(mode: .disconnectOnly, error: error, promise: nil, in: &eventContext)
@@ -615,19 +527,14 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 
     // Start the stream handler
-    func start(in eventContext: inout NetworkContext.EventContext) {
+    func start(in eventContext: inout Backend.Context) {
         log("start")
         self.eventLoop.preconditionInEventLoop()
-        switch self.swiftNetworkStreamHandle.invokeConnect() {
-        case .proceed(let linkage, let identifier):
-            linkage.invokeConnect(for: identifier, in: &eventContext)
-        case .handleViolation(let reason):
-            preconditionFailure("invokeConnect on SwiftNetworkStreamHandle: \(reason)")
-        }
+        Backend.connect(self, in: &eventContext)
     }
 
     // Stop and disconnect the stream handler
-    func stop(detachFromLowerProtocol: Bool = false, in eventContext: inout NetworkContext.EventContext) {
+    func stop(detachFromLowerProtocol: Bool = false, in eventContext: inout Backend.Context) {
         log("stop")
         self.eventLoop.preconditionInEventLoop()
         // Close the stream state machine; the same cleanup follows whether the stream was
@@ -639,39 +546,36 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             break
         }
 
-        switch self.swiftNetworkStreamHandle.invokeDisconnect() {
-        case .proceed(let linkage, let identifier):
-            linkage.invokeDisconnect(error: nil, for: identifier, in: &eventContext)
-        case .ignore:
-            break
-        }
+        Backend.disconnect(self, in: &eventContext)
         if detachFromLowerProtocol {
-            switch self.swiftNetworkStreamHandle.invokeDetach() {
-            case .proceed(let linkage, let identifier):
-                do throws(NetworkError) {
-                    try linkage.invokeDetach(for: identifier, in: &eventContext)
-                } catch {
-                    self.log("Failed to detach lower protocol: \(error)")
-                }
-                self.unregisterIfCloseCompleted(in: &eventContext)
-            case .skipNotAttached:
-                break
-            case .skipAlreadyDetached:
-                break
-            }
+            self.detachFromStream(in: &eventContext)
+        }
+    }
+
+    /// Detaches from the stream, then unregisters if the close already completed.
+    private func detachFromStream(in eventContext: inout Backend.Context) {
+        let wasAttached: Bool
+        do throws(NetworkError) {
+            wasAttached = try Backend.detach(self, in: &eventContext)
+        } catch {
+            self.log("Failed to detach lower protocol: \(error)")
+            wasAttached = true
+        }
+        if wasAttached {
+            self.unregisterIfCloseCompleted(in: &eventContext)
         }
     }
 
     /// Closes the channel if it isn't yet closed.
-    func closeIfNeeded(in eventContext: inout NetworkContext.EventContext) {
+    func closeIfNeeded(in eventContext: inout Backend.Context) {
         self._close(error: nil, promise: nil, in: &eventContext)
     }
 
     /// Unregisters a handler that just detached from its flow, if its close already completed.
     /// `_close` leaves the unregistration to the detach while the flow still delivers events to it.
-    private func unregisterIfCloseCompleted(in eventContext: inout NetworkContext.EventContext) {
+    private func unregisterIfCloseCompleted(in eventContext: inout Backend.Context) {
         if self.isCloseCompleted {
-            self.unregisterEventManager(in: &eventContext)
+            Backend.unregister(self, in: &eventContext)
         }
     }
 
@@ -679,25 +583,9 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     ///
     /// Queues the close cascade, which runs once the event context is released, before the entry
     /// that delivered the event returns.
-    internal func handleDisconnectedEvent(
-        error: NetworkError?,
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    internal func disconnected(error: NetworkError?, in eventContext: inout Backend.Context) {
         self.log("handleDisconnectedEvent error: \(String(describing: error))")
-        switch self.swiftNetworkStreamHandle.invokeDetach() {
-        case .proceed(let linkage, let identifier):
-            do throws(NetworkError) {
-                try linkage.invokeDetach(for: identifier, in: &eventContext)
-            } catch {
-                self.log("Failed to detach lower protocol: \(error)")
-            }
-            self.unregisterIfCloseCompleted(in: &eventContext)
-        case .skipNotAttached:
-            break
-        case .skipAlreadyDetached:
-            break
-        }
+        self.detachFromStream(in: &eventContext)
 
         let closeError: (any Error)?
         if error?.isTimeout == true {
@@ -713,7 +601,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         mode: StreamClosureState,
         error: (any Error)?,
         promise: EventLoopPromise<Void>?,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
         log("closeStream mode: \(mode)")
         switch mode {
@@ -733,7 +621,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     /// When there is no demand, we leave bytes inside SwiftNetwork's buffer as SwiftNetwork uses its buffer occupancy
     /// to drive flow control. If we always drained it, SwiftNetwork would think the data has been consumed and keep
     /// advancing its flow control window, defeating backpressure and letting unbounded bytes accumulate here.
-    private func deliverInboundDataDownstreamIfDemand(in eventContext: inout NetworkContext.EventContext) {
+    private func deliverInboundDataDownstreamIfDemand(in eventContext: inout Backend.Context) {
         // Only continue if there is a pending read.
         guard self.pendingRead else {
             return
@@ -751,10 +639,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     // Called when data is available to be read on the stream
     // NOTE: A new flow doesn't get this event for the data it arrived with: the first read after its initializer pulls
     // that data. This event is called for all input that arrives after the flow starts.
-    internal func handleInboundDataAvailableEvent(
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    internal func inboundDataAvailable(in eventContext: inout Backend.Context) {
         switch self.streamStateMachine.inboundDataAvailable() {
         case .readData:
             self.log("received input room available")
@@ -795,10 +680,10 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 
     /// Returns `true` if an end-of-stream event was surfaced
-    private func surfaceReadCompletion(in eventContext: inout NetworkContext.EventContext) -> Bool {
+    private func surfaceReadCompletion(in eventContext: inout Backend.Context) -> Bool {
         switch self.streamStateMachine.completeRead() {
         case .reportFin(let streamFullyClosed):
-            self.callouts.add(.streamInputClosed(self), in: &eventContext)
+            Backend.deliver(.inputClosed, to: self, in: &eventContext)
             if streamFullyClosed {
                 self.log("stream is now fully closed")
                 self.closeStream(mode: .disconnectOnly, error: nil, promise: nil, in: &eventContext)
@@ -807,7 +692,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             return true
 
         case .reportPeerReset(let code):
-            self.callouts.add(.streamError(self, QUICStreamResetError(code: code)), in: &eventContext)
+            Backend.deliver(.error(QUICStreamResetError(code: code)), to: self, in: &eventContext)
             return true
 
         case .nothingToReport:
@@ -815,7 +700,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         }
     }
 
-    func streamRead(in eventContext: inout NetworkContext.EventContext) {
+    func streamRead(in eventContext: inout Backend.Context) {
         self.eventLoop.preconditionInEventLoop()
 
         // Emit channel read complete when:
@@ -827,46 +712,29 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             // once per frame, and a later frame's report leaves its bytes for the next read.
             self.pendingRead = false
             self.isReadQueued = true
-            self.callouts.add(.streamRead(self), in: &eventContext)
+            Backend.deliver(.read, to: self, in: &eventContext)
         }
         let endOfStream = self.surfaceReadCompletion(in: &eventContext)
 
         if hasReadData || endOfStream {
-            self.callouts.add(.streamReadComplete(self), in: &eventContext)
+            Backend.deliver(.readComplete, to: self, in: &eventContext)
         }
     }
 
-    internal func handleOutboundRoomAvailableEvent(
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
+    internal func outboundRoomAvailable(in eventContext: inout Backend.Context) {
         log("received output available")
     }
 
-    // Stream handler is in the connected state
-    internal func handleConnectedEvent(
-        for instance: InstanceIdentifier,
-        in eventContext: inout NetworkContext.EventContext
-    ) {
-        self.eventLoop.preconditionInEventLoop()
-        log("connected")
+    /// The stream connected, with its ID if the driver assigned one.
+    internal func connected(streamID: QUICStreamID?, in eventContext: inout Backend.Context) {
+        Backend.deliver(.active, to: self, in: &eventContext)
 
-        guard let metadata: ProtocolMetadata<QUICProtocol> = self.getStreamMetadata(in: &eventContext) else {
-            self.logger.error("connected stream does not have access to metadata")
-            // Only schedules work for the next tick: no NIO code runs here.
-            self.connectedEventHandler?(nil)
-            return
-        }
-
-        self.callouts.add(.streamActive(self), in: &eventContext)
-
-        guard let rawStreamID = metadata.streamID else {
+        guard let streamID else {
             self.logger.error("connected stream does not have a stream ID assigned")
             self.connectedEventHandler?(nil)
             return
         }
 
-        let streamID = QUICStreamID(rawValue: rawStreamID)
         self.streamID = streamID
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID.rawValue)]"
@@ -890,38 +758,19 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self.connectedEventHandler?(self.streamID)
     }
 
-    internal func setNewFlowMetadata(_ newMetadata: ProtocolMetadata<QUICProtocol>) {
-        self.originalMetadata = newMetadata
-    }
-
-    internal func getStreamMetadata(
-        in eventContext: inout NetworkContext.EventContext
-    ) -> ProtocolMetadata<QUICProtocol>? {
-        if let originalMetadata {
-            return originalMetadata
-        } else {
-            if let metadata: ProtocolMetadata<QUICProtocol> = self.getMetadata(in: &eventContext) {
-                self.originalMetadata = metadata
-                return metadata
-            }
-        }
-        return nil
-    }
-
-    // Get metadata about the stream from the internal QUIC stack
-    private final func getMetadata<P: NetworkProtocol>(
-        in eventContext: inout NetworkContext.EventContext
-    ) -> ProtocolMetadata<P>? {
-        switch self.swiftNetworkStreamHandle.invokeGetMetadata() {
-        case .proceed(let linkage, let identifier):
-            return linkage.invokeGetMetadata(for: identifier, in: &eventContext) as ProtocolMetadata<P>?
-        case .ignore:
-            return nil
-        }
+    /// The stream connected without its metadata, so it can't be used.
+    internal func connectedWithoutMetadata() {
+        self.logger.error("connected stream does not have access to metadata")
+        // Only schedules work for the next tick: no NIO code runs here.
+        self.connectedEventHandler?(nil)
     }
 
     var isStreamChannelActive: Bool {
         self.isActive
+    }
+
+    var isStreamConnected: Bool {
+        self.streamStateMachine.isConnected
     }
 
     /// Write multiple buffers to the QUIC stream as a single `FrameArray`, optionally setting FIN.
@@ -934,7 +783,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     internal func writeBuffersToStream(
         _ buffers: some BidirectionalCollection<ByteBuffer>,
         fin: Bool = false,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) -> Bool {
         self.eventLoop.preconditionInEventLoop()
         log("writeBuffersToStream")
@@ -975,13 +824,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             }
             log("write \(frameArray.count) frames, \(totalBytes) bytes, fin: \(fin)")
 
-            switch self.swiftNetworkStreamHandle.invokeSendStreamData() {
-            case .proceed(let linkage, let identifier):
-                try linkage.invokeSendStreamData(frameArray, from: identifier, in: &eventContext)
-            case .handleViolation(let reason):
-                frameArray.finalizeAllFramesAsFailed()
-                throw SwiftNetworkStreamHandle.violationError(operation: "invokeSendStreamData", reason: reason)
-            }
+            try Backend.send(frameArray, for: self, in: &eventContext)
             return true
         } catch {
             self.log("writeBuffersToStream failed: \(error)", logLevel: .error)
@@ -989,7 +832,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         }
     }
 
-    internal func sendFIN(in eventContext: inout NetworkContext.EventContext) throws {
+    internal func sendFIN(in eventContext: inout Backend.Context) throws {
         self.eventLoop.preconditionInEventLoop()
 
         switch try self.streamStateMachine.sendFin() {
@@ -997,14 +840,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             self.log("sending connection complete")
             var finFrame = Frame(copyBuffer: [])
             finFrame.connectionComplete = true
-            var finFrameArray = FrameArray(frame: finFrame)
-            switch self.swiftNetworkStreamHandle.invokeSendStreamData() {
-            case .proceed(let linkage, let identifier):
-                try linkage.invokeSendStreamData(finFrameArray, from: identifier, in: &eventContext)
-            case .handleViolation(let reason):
-                finFrameArray.finalizeAllFramesAsFailed()
-                throw SwiftNetworkStreamHandle.violationError(operation: "invokeSendStreamData", reason: reason)
-            }
+            try Backend.send(FrameArray(frame: finFrame), for: self, in: &eventContext)
 
         case .ignore(.alreadyFinished):
             self.log("sendFIN ignored: send side already finished")
@@ -1015,7 +851,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 
     // Read from the stream
-    internal func read(in eventContext: inout NetworkContext.EventContext) -> Int {
+    internal func read(in eventContext: inout Backend.Context) -> Int {
         self.eventLoop.preconditionInEventLoop()
         log("read attempt")
         switch self.streamStateMachine.attemptRead() {
@@ -1028,17 +864,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
 
         var frameArray: FrameArray?
         do throws(NetworkError) {
-            switch self.swiftNetworkStreamHandle.invokeReceiveStreamData() {
-            case .proceed(let linkage, let identifier):
-                frameArray = try linkage.invokeReceiveStreamData(
-                    minimumBytes: 1,
-                    maximumBytes: Int.max,
-                    for: identifier,
-                    in: &eventContext
-                )
-            case .handleViolation(let reason):
-                throw SwiftNetworkStreamHandle.violationError(operation: "invokeReceiveStreamData", reason: reason)
-            }
+            frameArray = try Backend.receive(for: self, in: &eventContext)
         } catch {
             self.log("Failed to read with error: \(error)")
             frameArray = nil
@@ -1109,12 +935,10 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     func shutdownStream(
         direction: StreamShutdownDirection,
         applicationErrorCode: QUICApplicationErrorCode?,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
-        if let metadata: ProtocolMetadata<QUICProtocol> = self.getStreamMetadata(in: &eventContext) {
-            if let applicationErrorCode {
-                metadata.applicationError = applicationErrorCode.rawValue
-            }
+        if let applicationErrorCode {
+            Backend.setApplicationError(applicationErrorCode, for: self, in: &eventContext)
         }
         switch self.streamStateMachine.shutdownStream(
             direction: direction,
@@ -1126,7 +950,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
             self.log(
                 "shutdownStream shutting down in both directions, applicationErrorCode: \(String(describing: applicationErrorCode))"
             )
-            if self.swiftNetworkStreamHandle.isAttached {
+            if Backend.isAttached(self) {
                 self.closeStream(mode: .disconnectOnly, error: nil, promise: nil, in: &eventContext)
             }
 
@@ -1142,7 +966,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
                 in: &eventContext
             )
             if deliverEndOfStream {
-                self.callouts.add(.streamInputClosed(self), in: &eventContext)
+                Backend.deliver(.inputClosed, to: self, in: &eventContext)
             }
             if streamFullyClosed {
                 self.closeStream(mode: .disconnectOnly, error: nil, promise: nil, in: &eventContext)
@@ -1151,7 +975,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         case .readAlreadyClosed(let deliverEndOfStream):
             self.log("shutdownStream read side already closed")
             if deliverEndOfStream {
-                self.callouts.add(.streamInputClosed(self), in: &eventContext)
+                Backend.deliver(.inputClosed, to: self, in: &eventContext)
             }
 
         case .readPeerReset:
@@ -1184,11 +1008,136 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     }
 }
 
-@available(anyAppleOS 27, *)
-extension QUICChannelStreamHandler: ProtocolInstance {}
+// MARK: - SwiftNetwork
 
 @available(anyAppleOS 27, *)
-extension QUICChannelStreamHandler {
+extension QUICChannelStreamHandler where Backend == SwiftNetworkStreamChannelBackend {
+    /// The connection's queued callouts. See ``SwiftNetworkStreamChannelBackend/callouts``.
+    var callouts: QUICCallouts {
+        self.backend.callouts
+    }
+
+    /// A stream channel for a stream the peer opened, which the caller attaches to its flow.
+    convenience init(
+        role: Role,
+        parameters: Parameters,
+        streamID: QUICStreamID?,
+        logger: Logger,
+        remoteAddress: SendableAddress,
+        localAddress: SocketAddress?,
+        connectionChannel: any Channel,
+        callouts: QUICCallouts,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.init(
+            role: role,
+            streamID: streamID,
+            logger: logger,
+            remoteAddress: remoteAddress,
+            localAddress: localAddress,
+            connectionChannel: connectionChannel,
+            eventLoop: connectionChannel.eventLoop,
+            backend: SwiftNetworkStreamChannelBackend(callouts: callouts, context: parameters.context)
+        )
+        self.identifier = InstanceIdentifier(eventManager: &self.eventManager, in: &eventContext)
+    }
+
+    /// A stream channel attached to a new flow of `listenerProtocol`, or `nil` if the attach failed.
+    convenience init?(
+        role: Role,
+        local: Endpoint,
+        remote: Endpoint,
+        parameters: Parameters,
+        path: PathProperties,
+        streamID: QUICStreamID?,
+        logger: Logger,
+        remoteAddress: SendableAddress,
+        localAddress: SocketAddress?,
+        listenerProtocol: BaseStreamListenerLinkage,
+        connectionChannel: (any Channel)?,
+        eventLoop: any EventLoop,
+        callouts: QUICCallouts
+    ) {
+        #if DEBUG
+        assert(
+            !callouts.isInsideStack,
+            "QUICChannelStreamHandler attaches on construction, which requires that no event context is held"
+        )
+        #endif
+        self.init(
+            role: role,
+            streamID: streamID,
+            logger: logger,
+            remoteAddress: remoteAddress,
+            localAddress: localAddress,
+            connectionChannel: connectionChannel,
+            eventLoop: eventLoop,
+            backend: SwiftNetworkStreamChannelBackend(callouts: callouts, context: parameters.context)
+        )
+        self.identifier = InstanceIdentifier(context: self.context, eventManager: &self.eventManager)
+
+        // The calls the attach queues run as it returns, and may reach the pipeline, which exists.
+        do throws(NetworkError) {
+            try callouts.callFramework { () throws(NetworkError) in
+                try listenerProtocol.invokeAttachUpperProtocolToNewFlow(
+                    BaseInboundStreamLinkage(external: self),
+                    remote: remote,
+                    local: local,
+                    parameters: parameters,
+                    path: path
+                )
+            }
+        } catch {
+            self.log("Error attaching lower protocol: \(error)")
+            self.callouts.enter(as: self) { eventContext in
+                self.unregisterEventManager(in: &eventContext)
+            }
+            return nil
+        }
+    }
+
+    internal func setNewFlowMetadata(_ newMetadata: ProtocolMetadata<QUICProtocol>) {
+        self.backend.originalMetadata = newMetadata
+    }
+
+    internal func getStreamMetadata(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> ProtocolMetadata<QUICProtocol>? {
+        if let originalMetadata = self.backend.originalMetadata {
+            return originalMetadata
+        } else {
+            if let metadata: ProtocolMetadata<QUICProtocol> = self.getMetadata(in: &eventContext) {
+                self.backend.originalMetadata = metadata
+                return metadata
+            }
+        }
+        return nil
+    }
+
+    // Get metadata about the stream from the internal QUIC stack
+    private func getMetadata<P: NetworkProtocol>(
+        in eventContext: inout NetworkContext.EventContext
+    ) -> ProtocolMetadata<P>? {
+        switch self.swiftNetworkStreamHandle.invokeGetMetadata() {
+        case .proceed(let linkage, let identifier):
+            return linkage.invokeGetMetadata(for: identifier, in: &eventContext) as ProtocolMetadata<P>?
+        case .ignore:
+            return nil
+        }
+    }
+}
+
+@available(anyAppleOS 27, *)
+extension QUICChannelStreamHandler: ProtocolInstance where Backend == SwiftNetworkStreamChannelBackend {
+    var context: NetworkContext {
+        self.backend.context
+    }
+}
+
+@available(anyAppleOS 27, *)
+extension QUICChannelStreamHandler: ExternalProtocolLinkage, ExternalUpperProtocolLinkage, ExternalInboundDataLinkage,
+    ExternalInboundStreamLinkage
+where Backend == SwiftNetworkStreamChannelBackend {
     func handleNetworkProtocolEvent(
         event: SwiftNetwork.NetworkProtocolEvent,
         for instance: InstanceIdentifier,
@@ -1197,7 +1146,7 @@ extension QUICChannelStreamHandler {
         // do nothing
     }
 
-    /// Receives this stream's linkage, delivered synchronously from inside the second `init`'s
+    /// Receives this stream's linkage, delivered synchronously from inside the attaching `init`'s
     /// call to `invokeAttachUpperProtocolToNewFlow`, and completes the pairing: an external upper
     /// makes the second leg of the attach itself, which is what sets the flow up in QUIC.
     func invokeAttachLowerProtocol(
@@ -1216,7 +1165,65 @@ extension QUICChannelStreamHandler {
             path: path
         )
     }
+
+    // Stream handler is in the connected state
+    internal func handleConnectedEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.eventLoop.preconditionInEventLoop()
+        log("connected")
+
+        guard let metadata: ProtocolMetadata<QUICProtocol> = self.getStreamMetadata(in: &eventContext) else {
+            self.connectedWithoutMetadata()
+            return
+        }
+        self.connected(streamID: metadata.streamID.map { QUICStreamID(rawValue: $0) }, in: &eventContext)
+    }
+
+    internal func handleDisconnectedEvent(
+        error: NetworkError?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.disconnected(error: error, in: &eventContext)
+    }
+
+    internal func handleInboundDataAvailableEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.inboundDataAvailable(in: &eventContext)
+    }
+
+    internal func handleOutboundRoomAvailableEvent(
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.outboundRoomAvailable(in: &eventContext)
+    }
+
+    // Event that signals that RESET_STREAM was received
+    internal func handleInboundAbortedEvent(
+        error: SwiftNetwork.NetworkError?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.inboundAborted(error: error, in: &eventContext)
+    }
+
+    // Event that signals that STOP_SENDING was received
+    internal func handleOutboundAbortedEvent(
+        error: SwiftNetwork.NetworkError?,
+        for instance: InstanceIdentifier,
+        in eventContext: inout NetworkContext.EventContext
+    ) {
+        self.outboundAborted(error: error, in: &eventContext)
+    }
 }
+
+@available(anyAppleOS 27, *)
+extension QUICChannelStreamHandler: QUICInboundStreamChannel {}
 
 // MARK: - `Channel` and `ChannelCore` conformance
 
@@ -1308,7 +1315,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
         // with it held: queue them instead (see `QUICCallouts`). Other threads only use the pipeline
         // to hop onto the event loop.
         assert(
-            !self.eventLoop.inEventLoop || !self.callouts.isInsideStack,
+            !self.eventLoop.inEventLoop || !Backend.mayHoldContext(self),
             "Stream pipeline used while the event context may be held"
         )
         #endif
@@ -1377,7 +1384,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     func flush0() {
         self.eventLoop.preconditionInEventLoop()
         self.log("ChildChannel flush0")
-        self.callouts.enter(as: self) { eventContext in
+        Backend.withContext(self) { eventContext in
             // Clear data before returning in case queued tasks running when `enter` returns
             // send anything.
             if self.writeBuffersToStream(self.bufferedWriteData, fin: false, in: &eventContext) {
@@ -1394,7 +1401,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
 
         self.pendingRead = true
         // Try to satisfy the read immediately if there is data already buffered in SwiftNetwork.
-        self.callouts.enter(as: self) { eventContext in
+        Backend.withContext(self) { eventContext in
             self.deliverInboundDataDownstreamIfDemand(in: &eventContext)
         }
     }
@@ -1402,12 +1409,12 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     private func _close(
         error: (any Error)?,
         promise: EventLoopPromise<Void>?,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
         self.eventLoop.preconditionInEventLoop()
         if self.isClosed {
             if let promise {
-                self.callouts.add(.completePromise(promise, .success(())), in: &eventContext)
+                Backend.deliver(.completePromise(promise, .success(())), to: self, in: &eventContext)
             }
             return
         }
@@ -1417,7 +1424,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
         // A stream can be closed before it ever became active, e.g. its flow was attached in the
         // same read batch in which the connection tore down. Then it doesn't see 'channelInactive'
         // (it didn't see 'channelActive'), but its close promise is still completed.
-        self.callouts.add(.streamClosed(self, promise: promise, error: error), in: &eventContext)
+        Backend.deliver(.closed(promise: promise, error: error), to: self, in: &eventContext)
 
         // Complete the promise on the next loop tick.
         self.eventLoop.assumeIsolated().execute {
@@ -1431,9 +1438,9 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
             // Still attached, the flow delivers events to this handler, so it stays registered: a
             // stream the application closed stays attached until the flow's disconnect, after all
             // ACKs, and unregisters once that detaches it.
-            if !self.swiftNetworkStreamHandle.isAttached {
-                self.callouts.enter(as: self) { eventContext in
-                    self.unregisterEventManager(in: &eventContext)
+            if !Backend.isAttached(self) {
+                Backend.withContext(self) { eventContext in
+                    Backend.unregister(self, in: &eventContext)
                 }
             }
             self.clearHandlers()
@@ -1444,7 +1451,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     /// or send a bare FIN when nothing is buffered. Idempotent — `sendFIN` reacts
     /// to the state machine's `sendFin` action, so it is a no-op once the send
     /// side has already finished or been reset.
-    private func closeOutputSide(in eventContext: inout NetworkContext.EventContext) {
+    private func closeOutputSide(in eventContext: inout Backend.Context) {
         if self.bufferedWriteData.isEmpty {
             do {
                 try self.sendFIN(in: &eventContext)
@@ -1463,7 +1470,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     func close0(error: any Error, mode: CloseMode, promise: EventLoopPromise<Void>?) {
         self.eventLoop.preconditionInEventLoop()
         self.log("ChildChannel close0 mode \(mode)")
-        self.callouts.enter(as: self) { eventContext in
+        Backend.withContext(self) { eventContext in
             self.closeStreamSides(mode: mode, promise: promise, in: &eventContext)
         }
     }
@@ -1472,7 +1479,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     private func closeStreamSides(
         mode: CloseMode,
         promise: EventLoopPromise<Void>?,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
         switch mode {
         case .output:
@@ -1536,7 +1543,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
             "ChildChannel triggerUserOutboundEvent0: \(event)"
         )
 
-        self.callouts.enter(as: self) { eventContext in
+        Backend.withContext(self) { eventContext in
             self.handleUserOutboundEvent(event, promise: promise, in: &eventContext)
         }
         guard let promise else {
@@ -1551,7 +1558,7 @@ extension QUICChannelStreamHandler: Channel, ChannelCore {
     private func handleUserOutboundEvent(
         _ event: Any,
         promise: EventLoopPromise<Void>?,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
         switch event {
         case let event as NIOQUICHelpers.QUICStopSendingEvent:
@@ -1627,10 +1634,32 @@ extension QUICChannelStreamHandler {
     private func complete(
         _ promise: EventLoopPromise<Void>?,
         _ result: Result<Void, any Error>,
-        in eventContext: inout NetworkContext.EventContext
+        in eventContext: inout Backend.Context
     ) {
         if let promise {
-            self.callouts.add(.completePromise(promise, result), in: &eventContext)
+            Backend.deliver(.completePromise(promise, result), to: self, in: &eventContext)
+        }
+    }
+
+    /// Tells the pipeline what the backend queued.
+    func deliver(_ event: QUICStreamChannelEvent) {
+        switch event {
+        case .active:
+            self.deliverActive()
+        case .read:
+            self.deliverRead()
+        case .readComplete:
+            self.deliverReadComplete()
+        case .inputClosed:
+            self.deliverInputClosed()
+        case .stopSending(let code):
+            self.deliverStopSending(code: code)
+        case .error(let error):
+            self.deliverError(error)
+        case .closed(let promise, let error):
+            self.deliverClose(promise: promise, error: error)
+        case .completePromise(let promise, let result):
+            promise.completeWith(result)
         }
     }
 

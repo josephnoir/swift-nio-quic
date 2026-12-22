@@ -160,28 +160,13 @@ final class QUICCallouts {
 /// point that acquires the event context itself. See ``QUICCallouts``.
 @available(anyAppleOS 27, *)
 enum QUICCallout {
-    /// The stream channel became active: `channelRegistered`, then `channelActive`.
-    case streamActive(QUICChannelStreamHandler)
-    /// The stream channel's buffered inbound bytes, as a `channelRead`.
-    case streamRead(QUICChannelStreamHandler)
-    /// The end of a burst of reads on the stream channel: `channelReadComplete`, then auto-read.
-    case streamReadComplete(QUICChannelStreamHandler)
-    /// `ChannelEvent.inputClosed` on the stream channel.
-    case streamInputClosed(QUICChannelStreamHandler)
-    /// `QUICStopSendingEvent` on the stream channel.
-    case streamStopSending(QUICChannelStreamHandler, code: NIOQUICHelpers.QUICApplicationErrorCode)
-    /// `errorCaught` on the stream channel.
-    case streamError(QUICChannelStreamHandler, any Error)
-    /// The stream channel closed: its close promise, `errorCaught` if there's an error, then
-    /// `channelInactive` and `channelUnregistered` if it was active.
-    case streamClosed(QUICChannelStreamHandler, promise: EventLoopPromise<Void>?, error: (any Error)?)
+    /// An event for a stream channel's pipeline, or the completion of one of its promises.
+    case stream(SwiftNetworkStreamChannel, QUICStreamChannelEvent)
     /// A locally opened stream's outcome, for whoever opened it.
     case streamReady(
-        (Result<(streamID: QUICStreamID, handler: QUICChannelStreamHandler), any Error>) -> Void,
-        Result<(streamID: QUICStreamID, handler: QUICChannelStreamHandler), any Error>
+        (Result<(streamID: QUICStreamID, handler: SwiftNetworkStreamChannel), any Error>) -> Void,
+        Result<(streamID: QUICStreamID, handler: SwiftNetworkStreamChannel), any Error>
     )
-    /// Completes a promise.
-    case completePromise(EventLoopPromise<Void>, Result<Void, any Error>)
     /// A call into the connection channel.
     case connection(any QUICConnectionCalloutTarget, QUICConnectionCallout)
     /// Sets the QUIC connection's keep-alive interval. The setter is a framework entry point that
@@ -190,24 +175,10 @@ enum QUICCallout {
 
     func run(through callouts: QUICCallouts) {
         switch self {
-        case .streamActive(let stream):
-            stream.deliverActive()
-        case .streamRead(let stream):
-            stream.deliverRead()
-        case .streamReadComplete(let stream):
-            stream.deliverReadComplete()
-        case .streamInputClosed(let stream):
-            stream.deliverInputClosed()
-        case .streamStopSending(let stream, let code):
-            stream.deliverStopSending(code: code)
-        case .streamError(let stream, let error):
-            stream.deliverError(error)
-        case .streamClosed(let stream, let promise, let error):
-            stream.deliverClose(promise: promise, error: error)
+        case .stream(let stream, let event):
+            stream.deliver(event)
         case .streamReady(let onStreamReady, let result):
             onStreamReady(result)
-        case .completePromise(let promise, let result):
-            promise.completeWith(result)
         case .connection(let connection, let callout):
             connection.run(callout)
         case .setKeepalive(let metadata, let interval):
