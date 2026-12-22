@@ -115,6 +115,8 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
     private var scidPendingDeletion: QUICConnectionID?
 
     private var connectionNewFlowHandler: QUICChannelNewFlowHandler<Consumer>?
+    /// The keep-alive interval, until the connection connects and sets it.
+    private var keepAliveInterval: Duration?
 
     /// The connection's stream table, or nil if its streams are serviced as child
     /// channels.
@@ -432,15 +434,10 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
             role: self.role,
             streamListenerProtocol: streamListenerLinkage,
             datagramListenerProtocol: datagramListenerLinkage,
-            callouts: callouts,
-            // Keep-alive is driven by the connection flow handler on the server, but by the
-            // initial client stream on the client (set up below). A client using a stream
-            // table has no initial stream, so its flow handler carries it too.
-            keepAliveInterval: self.role == .server || usesStreamTable
-                ? configuration.keepAliveInterval
-                : nil
+            callouts: callouts
         )
         self.connectionNewFlowHandler = newFlowHandler
+        self.keepAliveInterval = configuration.keepAliveInterval
 
         // Clients set up an initial bidirectional stream (stream ID 0) so that the first
         // 'createBidirectionalStream' can reuse it.
@@ -460,8 +457,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
                 listenerProtocol: streamListenerLinkage,
                 connectionChannel: nil,
                 eventLoop: self.eventLoop,
-                callouts: callouts,
-                keepAliveInterval: configuration.keepAliveInterval
+                callouts: callouts
             )
 
             if let streamHandler {
@@ -1413,11 +1409,9 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
             return
         }
 
-        // A connection using a stream table has no stream handler that sets the keep-alive interval once
-        // it connects, so the flow handler carries it (see `init`) and it's set here.
-        if self.streamTable != nil, let newFlowHandler = self.connectionNewFlowHandler,
-            let keepAliveInterval = newFlowHandler.keepAliveInterval.take(),
-            let connectionMetadata = newFlowHandler.getConnectionMetadata(in: &eventContext)?.connectionMetadata
+        if let keepAliveInterval = self.keepAliveInterval.take(),
+            let connectionMetadata = self.connectionNewFlowHandler?.getConnectionMetadata(in: &eventContext)?
+                .connectionMetadata
         {
             // The setter acquires the event context itself, so it runs once the context is released.
             self.callouts.add(.setKeepalive(connectionMetadata, interval: keepAliveInterval), in: &eventContext)

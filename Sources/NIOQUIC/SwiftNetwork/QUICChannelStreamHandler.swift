@@ -104,7 +104,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
     #endif
     private var bufferedReadData: ByteBuffer = ByteBuffer()
     private var bufferedWriteData: TinyArray<ByteBuffer> = []
-    private var _keepAliveInterval: Duration? = nil
 
     /// A flag that is `true` when the downstream consumer has requested a read that has not yet been satisfied.
     ///
@@ -148,7 +147,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         localAddress: SocketAddress?,
         connectionChannel: any Channel,
         callouts: QUICCallouts,
-        keepAliveInterval: Duration? = nil,
         in eventContext: inout NetworkContext.EventContext
     ) {
         self.role = role
@@ -158,7 +156,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self._remoteAddress = remoteAddress
         self._localAddress = localAddress
         self.context = parameters.context
-        self._keepAliveInterval = keepAliveInterval
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
         #endif
@@ -189,8 +186,7 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         listenerProtocol: BaseStreamListenerLinkage,
         connectionChannel: (any Channel)?,
         eventLoop: any EventLoop,
-        callouts: QUICCallouts,
-        keepAliveInterval: Duration? = nil
+        callouts: QUICCallouts
     ) {
         #if DEBUG
         assert(
@@ -205,7 +201,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         self._remoteAddress = remoteAddress
         self._localAddress = localAddress
         self.context = parameters.context
-        self._keepAliveInterval = keepAliveInterval
         #if DEBUG
         self.logPrefix = "[\(self.role.description)][S\(streamID == nil ? "?" : String(streamID!.rawValue))]"
         #endif
@@ -864,13 +859,6 @@ final class QUICChannelStreamHandler: ExternalInboundStreamLinkage, @unchecked S
         }
 
         self.callouts.add(.streamActive(self), in: &eventContext)
-        log("setting up metadata handlers")
-        if let keepAliveTime = self._keepAliveInterval, let connectionMetadata = metadata.connectionMetadata {
-            log("setting keepalive interval")
-            // The setter acquires the event context itself, so it runs once the context is released.
-            // The connection unsets it when it closes.
-            self.callouts.add(.setKeepalive(connectionMetadata, interval: keepAliveTime), in: &eventContext)
-        }
 
         guard let rawStreamID = metadata.streamID else {
             self.logger.error("connected stream does not have a stream ID assigned")

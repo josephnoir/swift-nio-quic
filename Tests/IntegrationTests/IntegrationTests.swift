@@ -717,6 +717,71 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(connectionChannel.isActive, "Connection channel is still active after the idle timeout")
     }
 
+    func testKeepalivesFromTheClientHoldAnIdleConnectionOpen() async throws {
+        try await self.verifyKeepalivesHoldAnIdleConnectionOpen(clientKeepAliveTime: .milliseconds(500))
+    }
+
+    func testKeepalivesFromTheServerHoldAnIdleConnectionOpen() async throws {
+        try await self.verifyKeepalivesHoldAnIdleConnectionOpen(serverKeepAliveTime: .milliseconds(500))
+    }
+
+    /// Keep-alives keep a connection that has no streams open past its idle timeout.
+    private func verifyKeepalivesHoldAnIdleConnectionOpen(
+        clientKeepAliveTime: Duration? = nil,
+        serverKeepAliveTime: Duration? = nil
+    ) async throws {
+        let (_, serverChannel, serverMultiplexer, clientMultiplexer) = try await makeClientAndServerPair(
+            maxIdleTimeout: .seconds(3),
+            clientKeepAliveTime: clientKeepAliveTime,
+            serverKeepAliveTime: serverKeepAliveTime
+        )
+
+        let connection = try await clientMultiplexer.createNewConnection(
+            serverName: serverChannel.localAddress!.ipAddress!,
+            remoteAddress: serverChannel.localAddress!,
+            inboundStreamInitializer: { channel in
+                channel.eventLoop.makeCompletedFuture { fatalError() }
+            }
+        )
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await connection in serverMultiplexer.inboundConnections {
+                    for await stream in connection.inboundStreams {
+                        try await stream.executeThenClose { inbound, outbound in
+                            for try await buffer in inbound {
+                                XCTAssertEqual(buffer, .init(string: "ping"))
+                                try await outbound.write(.init(string: "pong"))
+                                outbound.finish()
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Idle, without a stream, for longer than the idle timeout.
+            try await Task.sleep(for: .seconds(5))
+
+            // The connection still carries streams.
+            let stream = try await connection.createBidirectionalStream { streamInitializer in
+                makeAsyncStreamChannel(streamInitializer.channel)
+            }
+            let response = try await stream.executeThenClose { inbound, outbound in
+                try await outbound.write(.init(string: "ping"))
+                outbound.finish()
+
+                var response = ByteBuffer()
+                for try await buffer in inbound {
+                    response.writeImmutableBuffer(buffer)
+                }
+                return response
+            }
+            XCTAssertEqual(response, ByteBuffer(string: "pong"))
+
+            group.cancelAll()
+        }
+    }
+
     // MARK: - Zero-length connection ID tests (RFC 9000 Section 5.1)
 
     func testZeroLengthClientSCID() async throws {
