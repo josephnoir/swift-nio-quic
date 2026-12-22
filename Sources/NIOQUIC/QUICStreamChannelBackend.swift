@@ -73,13 +73,18 @@ protocol QUICStreamChannelBackend: SendableMetatype {
     /// Detaches the handler from its stream.
     ///
     /// - Returns: `true` if the handler was attached.
-    /// - Throws: If the driver failed to detach it; the handler is detached all the same.
+    /// - Throws: If the driver failed to detach the handler, which was attached; it's detached all
+    ///   the same.
     static func detach(_ handler: Handler, in context: inout Context) throws(NetworkError) -> Bool
 
     /// Releases what the driver holds for the handler, once it's detached and its close completed.
     static func unregister(_ handler: Handler, in context: inout Context)
 
     /// Hands `frames` to the stream.
+    ///
+    /// - Throws: If the stream can't take them. The frames are finalized all the same: frames the
+    ///   backend doesn't hand to the driver are finalized as failed before it throws, since the
+    ///   caller can't finalize them and a frame traps if it's released unfinalized.
     static func send(
         _ frames: consuming FrameArray,
         for handler: Handler,

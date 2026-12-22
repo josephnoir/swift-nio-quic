@@ -559,7 +559,7 @@ final class QUICChannelStreamHandler<Backend: QUICStreamChannelBackend>: @unchec
             wasAttached = try Backend.detach(self, in: &eventContext)
         } catch {
             self.log("Failed to detach lower protocol: \(error)")
-            wasAttached = true
+            wasAttached = true  // A backend throws only for a handler that was attached.
         }
         if wasAttached {
             self.unregisterIfCloseCompleted(in: &eventContext)
@@ -727,6 +727,9 @@ final class QUICChannelStreamHandler<Backend: QUICStreamChannelBackend>: @unchec
 
     /// The stream connected, with its ID if the driver assigned one.
     internal func connected(streamID: QUICStreamID?, in eventContext: inout Backend.Context) {
+        self.eventLoop.preconditionInEventLoop()
+        self.log("connected")
+
         Backend.deliver(.active, to: self, in: &eventContext)
 
         guard let streamID else {
@@ -756,13 +759,6 @@ final class QUICChannelStreamHandler<Backend: QUICStreamChannelBackend>: @unchec
         }
 
         self.connectedEventHandler?(self.streamID)
-    }
-
-    /// The stream connected without its metadata, so it can't be used.
-    internal func connectedWithoutMetadata() {
-        self.logger.error("connected stream does not have access to metadata")
-        // Only schedules work for the next tick: no NIO code runs here.
-        self.connectedEventHandler?(nil)
     }
 
     var isStreamChannelActive: Bool {
@@ -1171,11 +1167,11 @@ where Backend == SwiftNetworkStreamChannelBackend {
         for instance: InstanceIdentifier,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        self.eventLoop.preconditionInEventLoop()
-        log("connected")
-
         guard let metadata: ProtocolMetadata<QUICProtocol> = self.getStreamMetadata(in: &eventContext) else {
-            self.connectedWithoutMetadata()
+            self.eventLoop.preconditionInEventLoop()
+            self.logger.error("connected stream does not have access to metadata")
+            // Only schedules work for the next tick: no NIO code runs here.
+            self.connectedEventHandler?(nil)
             return
         }
         self.connected(streamID: metadata.streamID.map { QUICStreamID(rawValue: $0) }, in: &eventContext)
@@ -1663,7 +1659,7 @@ extension QUICChannelStreamHandler {
         }
     }
 
-    func deliverActive() {
+    private func deliverActive() {
         // A channel closed before it became active sees neither event.
         if self.isPipelineClosed || self.isActive {
             return
@@ -1673,7 +1669,7 @@ extension QUICChannelStreamHandler {
         self.pipeline.fireChannelActive()
     }
 
-    func deliverRead() {
+    private func deliverRead() {
         self.isReadQueued = false
         if self.isPipelineClosed {
             return
@@ -1681,35 +1677,35 @@ extension QUICChannelStreamHandler {
         self.flushBufferedReadData()
     }
 
-    func deliverReadComplete() {
+    private func deliverReadComplete() {
         if self.isPipelineClosed {
             return
         }
         self.fireChannelReadComplete()
     }
 
-    func deliverInputClosed() {
+    private func deliverInputClosed() {
         if self.isPipelineClosed {
             return
         }
         self.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
     }
 
-    func deliverStopSending(code: NIOQUICHelpers.QUICApplicationErrorCode) {
+    private func deliverStopSending(code: NIOQUICHelpers.QUICApplicationErrorCode) {
         if self.isPipelineClosed {
             return
         }
         self.pipeline.fireUserInboundEventTriggered(NIOQUICHelpers.QUICStopSendingEvent(code: code))
     }
 
-    func deliverError(_ error: any Error) {
+    private func deliverError(_ error: any Error) {
         if self.isPipelineClosed {
             return
         }
         self.pipeline.fireErrorCaught(error)
     }
 
-    func deliverClose(promise: EventLoopPromise<Void>?, error: (any Error)?) {
+    private func deliverClose(promise: EventLoopPromise<Void>?, error: (any Error)?) {
         assert(!self.isPipelineClosed)
         // As NIO's channels do: update the state first, then the close promise, then the events.
         self.isPipelineClosed = true
