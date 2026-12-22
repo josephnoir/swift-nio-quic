@@ -65,6 +65,8 @@ struct ConsumerConnectionConfigurationTests {
     @available(anyAppleOS 27, *)
     @Test(arguments: DriverPairing.all, [Role.client, .server])
     func aNegativeKeepAliveIntervalSendsNoKeepalives(drivers: DriverPairing, sender: Role) async throws {
+        let recording = StreamRecording()
+        let failures = NIOLockedValueBox<[String]>([])
         let interval = Duration.milliseconds(-500)
         let configureClient: (inout QUICConfiguration) -> Void = { configuration in
             if sender == .client { configuration.keepAliveInterval = interval }
@@ -78,12 +80,22 @@ struct ConsumerConnectionConfigurationTests {
             drivers: drivers,
             configureClient: configureClient,
             configureServer: configureServer,
-            client: RecordConsumer(recording: StreamRecording()),
-            server: EchoConsumer()
+            client: RecordConsumer(recording: recording),
+            server: EchoConsumer(failures: failures)
         ) { pair in
+            // The connection works until it idles out.
+            _ = try await pair.openClientStream(writing: ByteBuffer(string: "ping"), fin: true)
+            let visits = await recording.visits(until: { visit in
+                if case .endOfStream = visit.readOutcome { return true }
+                return false
+            })
+            #expect(visits.last.map { String(buffer: $0.bytesReadSoFar) } == "ping")
+
             let closed = try await trackChannelClose(of: pair.clientConnection.channel, within: .seconds(10))
             #expect(closed)
         }
+
+        #expect(failures.withLockedValue { $0 }.isEmpty)
     }
 
     /// A client that starts with a version no one speaks gets Version Negotiation and connects in
