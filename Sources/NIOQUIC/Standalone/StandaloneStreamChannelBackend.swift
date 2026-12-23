@@ -28,16 +28,20 @@ import Musl
 
 /// A stream channel on a standalone connection.
 @available(anyAppleOS 27, *)
-typealias StandaloneStreamChannel<Consumer: QUICStreamConsumer & ~Copyable> =
-    QUICChannelStreamHandler<StandaloneStreamChannelBackend<Consumer>>
+typealias StandaloneStreamChannel = QUICChannelStreamHandler<StandaloneStreamChannelBackend>
 
 /// A standalone connection's side of a stream channel: calls go to the stream's flow through the
 /// ``StandaloneQUICDriver``, and pipeline events wait with the driver's other deliveries.
 ///
 /// The driver routes the flow's events to the handler while it's attached, and forgets the handler
 /// as it detaches.
+///
+/// Not generic over the driver's consumer: a connection with stream channels has none, so its
+/// driver is a `StandaloneQUICDriver<QUICStreamChannels>`, and the stream channel's code is
+/// specialized for it. A backend generic over the consumer made every call look up generic
+/// metadata at run time.
 @available(anyAppleOS 27, *)
-struct StandaloneStreamChannelBackend<Consumer: QUICStreamConsumer & ~Copyable>: QUICStreamChannelBackend {
+struct StandaloneStreamChannelBackend: QUICStreamChannelBackend {
     /// A standalone connection has no event context. The driver takes the connection's events, and
     /// delivers what the call queued, once the outermost call returns.
     struct Context {}
@@ -46,12 +50,12 @@ struct StandaloneStreamChannelBackend<Consumer: QUICStreamConsumer & ~Copyable>:
     ///
     /// Held for the handler's lifetime. The driver holds the handler only while it's attached, so
     /// the cycle ends as it detaches, or as the driver drops its channel references.
-    let driver: StandaloneQUICDriver<Consumer>
+    let driver: StandaloneQUICDriver<QUICStreamChannels>
 
     /// The stream's flow, until the handler detaches from it.
     var flow: StandaloneFlowID?
 
-    init(driver: StandaloneQUICDriver<Consumer>, flow: StandaloneFlowID) {
+    init(driver: StandaloneQUICDriver<QUICStreamChannels>, flow: StandaloneFlowID) {
         self.driver = driver
         self.flow = flow
     }

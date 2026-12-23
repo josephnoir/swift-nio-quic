@@ -57,13 +57,13 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
     /// The stream channels, by flow, while they're attached to their flows. Only a connection without
     /// a stream table has stream channels.
-    private var streamChannelsByFlow: [StandaloneFlowID: StandaloneStreamChannel<Consumer>]
+    private var streamChannelsByFlow: [StandaloneFlowID: StandaloneStreamChannel]
     /// The stream channels whose streams connected, until their close completes:
     /// ``closeAllStreams()`` closes them, and ``quiesceStreams()`` tells them the connection closes.
-    private var openStreamChannels: [QUICStreamID: StandaloneStreamChannel<Consumer>]
+    private var openStreamChannels: [QUICStreamID: StandaloneStreamChannel]
     /// What the stream channels the local peer opened wait for as they connect, by flow: the call
     /// that hands them to the connection channel.
-    private var pendingOutboundStreams: [StandaloneFlowID: OutboundStreamReady]
+    private var pendingOutboundStreams: [StandaloneFlowID: StandaloneOutboundStreamReady]
     /// Whether the connection has gone away, so that it takes no new stream channels.
     private var areStreamChannelsClosed: Bool
 
@@ -115,7 +115,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     private var streamChannelCallDepth: Int
     /// What the channel is told, queued while the driver takes the connection's events, and kept
     /// until the channel exists.
-    private var channelDeliveries: Deque<ChannelDelivery>
+    private var channelDeliveries: Deque<StandaloneChannelDelivery>
 
     /// The connection's timer: when it's armed for, and its handle.
     private var timer: (deadline: NIODeadline, callback: NIOScheduledCallback)?
@@ -547,8 +547,14 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         }
         var outcome = StandaloneDeliveryOutcome.nothingDelivered
         while !self.channelDeliveries.isEmpty {
-            var batch = Deque<ChannelDelivery>()
+            var batch = Deque<StandaloneChannelDelivery>()
             swap(&batch, &self.channelDeliveries)
+            defer {
+                // Keep the storage for the next batch, unless deliveries were queued meanwhile.
+                if self.channelDeliveries.isEmpty {
+                    swap(&batch, &self.channelDeliveries)
+                }
+            }
             while let delivery = batch.popFirst() {
                 outcome = .delivered
                 // What the channel is told goes nowhere once it has gone inactive.
@@ -894,7 +900,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         futures.reserveCapacity(self.openStreamChannels.count)
         for (_, streamChannel) in self.openStreamChannels {
             futures.append(streamChannel.closeFuture)
-            StandaloneStreamChannelBackend<Consumer>.withContext(streamChannel) { context in
+            StandaloneStreamChannelBackend.withContext(streamChannel) { context in
                 streamChannel.stop(detachFromLowerProtocol: true, in: &context)
                 streamChannel.closeIfNeeded(in: &context)
             }
@@ -1122,7 +1128,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     func createOutboundStream(
         type: QUICStreamType,
         connectionChannel: any Channel,
-        onStreamReady: @escaping OutboundStreamReady
+        onStreamReady: @escaping StandaloneOutboundStreamReady
     ) throws {
         if self.areStreamChannelsClosed {
             throw ChannelError.ioOnClosedChannel
@@ -1139,17 +1145,27 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         let flow = try self.openStream(unidirectional: type.isUnidirectional)
         let streamChannel = self.makeStreamChannel(flow: flow, id: nil, connectionChannel: connectionChannel)
         self.pendingOutboundStreams[flow] = onStreamReady
-        StandaloneStreamChannelBackend<Consumer>.withContext(streamChannel) { context in
+        StandaloneStreamChannelBackend.withContext(streamChannel) { context in
             streamChannel.start(in: &context)
         }
+    }
+
+    /// The driver as its stream channels hold it. A connection without a stream table belongs to a
+    /// `QUICHandler<QUICStreamChannels>`, the only handler without a consumer, so stream channels'
+    /// code is specialized for that driver rather than generic over the consumer.
+    private var streamChannelDriver: StandaloneQUICDriver<QUICStreamChannels> {
+        guard let driver = self as? StandaloneQUICDriver<QUICStreamChannels> else {
+            preconditionFailure("Stream channels on a connection whose consumer is \(Consumer.self)")
+        }
+        return driver
     }
 
     private func makeStreamChannel(
         flow: StandaloneFlowID,
         id: QUICStreamID?,
         connectionChannel: (any Channel)?
-    ) -> StandaloneStreamChannel<Consumer> {
-        let streamChannel = StandaloneStreamChannel<Consumer>(
+    ) -> StandaloneStreamChannel {
+        let streamChannel = StandaloneStreamChannel(
             role: self.role,
             streamID: id,
             logger: self.logger,
@@ -1157,7 +1173,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
             localAddress: self.localAddress,
             connectionChannel: connectionChannel,
             eventLoop: self.eventLoop,
-            backend: StandaloneStreamChannelBackend(driver: self, flow: flow)
+            backend: StandaloneStreamChannelBackend(driver: self.streamChannelDriver, flow: flow)
         )
         self.streamChannelsByFlow[flow] = streamChannel
         return streamChannel
@@ -1177,7 +1193,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         let streamChannel = self.makeStreamChannel(flow: flow, id: id, connectionChannel: channelView.channel)
         // A stream the peer opened is connected as it's reported.
         self.streamChannelOpened(streamChannel, id: id)
-        var context = StandaloneStreamChannelBackend<Consumer>.Context()
+        var context = StandaloneStreamChannelBackend.Context()
         streamChannel.connected(streamID: id, in: &context)
         // Only queues it: the initializer runs once its `channelActive` was delivered.
         channelView.newInboundStream(id: id, channel: streamChannel)
@@ -1187,12 +1203,12 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     /// Runs `body` with the stream channel of `flow`, if it has one, for an event of the flow.
     private func withStreamChannel(
         of flow: StandaloneFlowID,
-        _ body: (StandaloneStreamChannel<Consumer>, inout StandaloneStreamChannelBackend<Consumer>.Context) -> Void
+        _ body: (StandaloneStreamChannel, inout StandaloneStreamChannelBackend.Context) -> Void
     ) {
         guard let streamChannel = self.streamChannelsByFlow[flow] else {
             return
         }
-        var context = StandaloneStreamChannelBackend<Consumer>.Context()
+        var context = StandaloneStreamChannelBackend.Context()
         body(streamChannel, &context)
     }
 
@@ -1205,7 +1221,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         if let id {
             self.streamChannelOpened(streamChannel, id: id)
         }
-        var context = StandaloneStreamChannelBackend<Consumer>.Context()
+        var context = StandaloneStreamChannelBackend.Context()
         streamChannel.connected(streamID: id, in: &context)
         // Delivered after the channel's `channelActive`, which the initializer needs.
         if let onStreamReady = self.pendingOutboundStreams.removeValue(forKey: flow) {
@@ -1221,7 +1237,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     }
 
     /// Tracks a stream channel whose stream connected until its close completes.
-    private func streamChannelOpened(_ streamChannel: StandaloneStreamChannel<Consumer>, id: QUICStreamID) {
+    private func streamChannelOpened(_ streamChannel: StandaloneStreamChannel, id: QUICStreamID) {
         self.openStreamChannels[id] = streamChannel
         // Cleared as the close completes, which ends the cycle through the closure.
         streamChannel.setDisconnectedEventHandler { _ in
@@ -1232,7 +1248,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     /// Stops every stream channel as the connection goes away, and fails the streams still opening.
     private func tearDownStreamChannels() {
         self.areStreamChannelsClosed = true
-        var context = StandaloneStreamChannelBackend<Consumer>.Context()
+        var context = StandaloneStreamChannelBackend.Context()
         for (_, streamChannel) in self.openStreamChannels {
             streamChannel.stop(detachFromLowerProtocol: true, in: &context)
         }
@@ -1270,8 +1286,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     }
 
     /// Queues what a stream channel's pipeline is told, for when the call that queued it returns.
-    func queueStreamChannelEvent(_ event: QUICStreamChannelEvent, for streamChannel: StandaloneStreamChannel<Consumer>)
-    {
+    func queueStreamChannelEvent(_ event: QUICStreamChannelEvent, for streamChannel: StandaloneStreamChannel) {
         self.channelDeliveries.append(.streamChannel(streamChannel, event))
     }
 
@@ -1324,27 +1339,27 @@ private enum StandaloneDeliveryOutcome {
 
 // MARK: - Channel deliveries
 
+/// A call into the channel or a stream channel, queued while the driver takes the connection's
+/// events. Not nested in the generic driver, so that queueing and delivering it is specialized.
 @available(anyAppleOS 27, *)
-extension StandaloneQUICDriver where Consumer: ~Copyable {
-    /// A call into the channel, queued while the driver takes the connection's events.
-    fileprivate enum ChannelDelivery {
-        /// The handshake completed. The peer accepts datagrams up to the given size, none if it's zero.
-        case handshakeCompleted(peerMaxDatagramFrameSize: Int)
-        /// The connection closed, with an error or cleanly.
-        case closed((any Error)?)
-        /// A datagram arrived, for a `channelRead`.
-        case datagramRead(ByteBuffer)
-        /// Sending datagrams failed, for an `errorCaught`.
-        case datagramError(any Error)
-        /// What a stream channel's pipeline is told.
-        case streamChannel(StandaloneStreamChannel<Consumer>, QUICStreamChannelEvent)
-        /// A stream channel the local peer opened connected, or failed to.
-        case outboundStream(OutboundStreamReady, Result<(QUICStreamID, StandaloneStreamChannel<Consumer>), any Error>)
-    }
-
-    /// Hands a stream channel the local peer opened to the connection channel, once it connected.
-    typealias OutboundStreamReady = (Result<(QUICStreamID, StandaloneStreamChannel<Consumer>), any Error>) -> Void
+private enum StandaloneChannelDelivery {
+    /// The handshake completed. The peer accepts datagrams up to the given size, none if it's zero.
+    case handshakeCompleted(peerMaxDatagramFrameSize: Int)
+    /// The connection closed, with an error or cleanly.
+    case closed((any Error)?)
+    /// A datagram arrived, for a `channelRead`.
+    case datagramRead(ByteBuffer)
+    /// Sending datagrams failed, for an `errorCaught`.
+    case datagramError(any Error)
+    /// What a stream channel's pipeline is told.
+    case streamChannel(StandaloneStreamChannel, QUICStreamChannelEvent)
+    /// A stream channel the local peer opened connected, or failed to.
+    case outboundStream(StandaloneOutboundStreamReady, Result<(QUICStreamID, StandaloneStreamChannel), any Error>)
 }
+
+/// Hands a stream channel the local peer opened to the connection channel, once it connected.
+@available(anyAppleOS 27, *)
+typealias StandaloneOutboundStreamReady = (Result<(QUICStreamID, StandaloneStreamChannel), any Error>) -> Void
 
 // MARK: - Timer and wake-up
 
