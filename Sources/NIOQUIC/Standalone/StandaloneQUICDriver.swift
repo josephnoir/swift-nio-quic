@@ -366,9 +366,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         }
         self.advanceClock()
         self.environment.turn()
-        let didDeliver = self.processEvents()
+        let outcome = self.processEvents()
         self.rescheduleTimer()
-        self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
+        self.drainAndReconcileIfNeeded(after: outcome)
     }
 
     private func rescheduleTimer() {
@@ -396,18 +396,18 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     fileprivate func timerFired() {
         self.timer = nil
         self.environment.turn(now: Self.instant(for: self.eventLoop.now))
-        let didDeliver = self.processEvents()
+        let outcome = self.processEvents()
         self.rescheduleTimer()
-        self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
+        self.drainAndReconcileIfNeeded(after: outcome)
     }
 
     /// Ends a call the event loop made: sends the connection's output, and applies the lifecycle
     /// transition the channel was told about, say a handshake that completed with nothing to send.
-    private func drainAndReconcileIfNeeded(didDeliver: Bool) {
+    private func drainAndReconcileIfNeeded(after outcome: StandaloneDeliveryOutcome) {
         if self.inReadLoop {
             return  // The read loop drains and reconciles as it ends.
         }
-        if self.outputReady || didDeliver {
+        if self.outputReady || outcome == .delivered {
             self.channelView?.drainOutboundAndReconcileLifecycle()
         }
     }
@@ -418,9 +418,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     ///
     /// - Returns: Whether the channel was told anything.
     @discardableResult
-    private func processEvents() -> Bool {
+    private func processEvents() -> StandaloneDeliveryOutcome {
         if self.isProcessingEvents {
-            return false
+            return .nothingDelivered
         }
         self.isProcessingEvents = true
         while let event = self.environment.nextEvent() {
@@ -438,10 +438,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// the queue before it returns.
     ///
     /// - Returns: Whether the channel was told anything.
-    private func deliverToChannel() -> Bool {
-        var didDeliver = false
+    private func deliverToChannel() -> StandaloneDeliveryOutcome {
+        var outcome = StandaloneDeliveryOutcome.nothingDelivered
         while let channelView = self.channelView, let delivery = self.channelDeliveries.popFirst() {
-            didDeliver = true
+            outcome = .delivered
             switch delivery {
             case .handshakeCompleted(let peerMaxDatagramFrameSize):
                 channelView.handshakeCompleted(peerMaxDatagramFrameSize: peerMaxDatagramFrameSize)
@@ -449,7 +449,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
                 channelView.connectionClosed(error: error)
             }
         }
-        return didDeliver
+        return outcome
     }
 
     private func handle(_ event: StandaloneEvent) {
@@ -460,8 +460,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             self.streamTable?.standaloneStreamConnected(flow: flow, id: self.streamID(of: flow))
         case .newInboundFlow(let flow, let tag):
             let id = QUICStreamID(rawValue: tag)
-            let isTaken = self.streamTable?.standaloneInboundStream(flow: flow, id: id) ?? false
-            if !isTaken {
+            switch self.streamTable?.standaloneInboundStream(flow: flow, id: id) ?? .refused {
+            case .accepted:
+                ()
+            case .refused:
                 // The table has closed.
                 self.connection.disconnect(flow: flow, error: nil)
                 self.connection.teardown(flow: flow)
@@ -547,8 +549,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             // The connection reported something before the channel existed, say a connect that
             // failed straight away. Tell the channel once it's set up.
             self.eventLoop.assumeIsolatedUnsafeUnchecked().execute {
-                let didDeliver = self.deliverToChannel()
-                self.drainAndReconcileIfNeeded(didDeliver: didDeliver)
+                let outcome = self.deliverToChannel()
+                self.drainAndReconcileIfNeeded(after: outcome)
             }
         }
     }
@@ -800,6 +802,23 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
 @available(anyAppleOS 27, *)
 extension StandaloneQUICDriver: QUICConnectionProtocol where Consumer: ~Copyable {}
+
+// MARK: - Outcomes
+
+/// What became of a stream the peer opened.
+enum StandaloneInboundStreamOutcome {
+    /// It was taken, to be presented to the consumer.
+    case accepted
+    /// It was refused, as the stream table has closed: the driver closes the stream.
+    case refused
+}
+
+/// Whether the driver told the channel anything, which the channel then reconciles its lifecycle
+/// with. Not nested in the generic driver, so that code using it is specialized.
+private enum StandaloneDeliveryOutcome {
+    case delivered
+    case nothingDelivered
+}
 
 // MARK: - Channel deliveries
 

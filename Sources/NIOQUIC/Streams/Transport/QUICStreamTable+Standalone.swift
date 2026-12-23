@@ -24,10 +24,10 @@ import NIOQUICHelpers
 extension QUICStreamTable where Consumer: ~Copyable {
     /// The peer opened a stream. Its flow is connected and may hold data already.
     ///
-    /// - Returns: Whether the table took the stream. A closed table takes none.
-    func standaloneInboundStream(flow: StandaloneFlowID, id: QUICStreamID) -> Bool {
+    /// - Returns: Whether the table took the stream: a closed table refuses it.
+    func standaloneInboundStream(flow: StandaloneFlowID, id: QUICStreamID) -> StandaloneInboundStreamOutcome {
         if self.isClosed {
-            return false
+            return .refused
         }
         let handle = self.insertSlot(id: id, state: nil)
         guard let transport = self._transportStates.pointer(for: handle) else {
@@ -37,7 +37,7 @@ extension QUICStreamTable where Consumer: ~Copyable {
         self._byStandaloneFlow[flow] = handle
         self.assignID(id, to: handle)
         self._markReady(handle: handle, transport: transport, events: [.opened, .readable])
-        return true
+        return .accepted
     }
 
     /// The connection assigned a stream the local peer opened its ID.
