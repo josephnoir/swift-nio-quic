@@ -58,6 +58,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// The stream channels, by flow, while they're attached to their flows. Only a connection without
     /// a stream table has stream channels.
     private var streamChannelsByFlow: [StandaloneFlowID: StandaloneStreamChannel]
+    /// The stream channels that detached from their flows since the driver last took the
+    /// connection's events. The flow's disconnect still closes each, as on the SwiftNetwork stack,
+    /// where a handler gets the disconnect its flow queued before it detached.
+    private var detachedStreamChannels: [StandaloneFlowID: StandaloneStreamChannel]
     /// The stream channels whose streams connected, until their close completes:
     /// ``closeAllStreams()`` closes them, and ``quiesceStreams()`` tells them the connection closes.
     private var openStreamChannels: [QUICStreamID: StandaloneStreamChannel]
@@ -160,6 +164,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.logger = logger
         self.streamTable = nil
         self.streamChannelsByFlow = [:]
+        self.detachedStreamChannels = [:]
         self.openStreamChannels = [:]
         self.pendingOutboundStreams = [:]
         self.areStreamChannelsClosed = false
@@ -528,6 +533,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         while let event = self.environment.nextEvent() {
             self.handle(event)
         }
+        self.closeDetachedStreamChannels()
         self.isProcessingEvents = false
 
         return self.deliverToChannel()
@@ -640,7 +646,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             if let streamTable = self.streamTable {
                 streamTable.standaloneStreamDisconnected(flow: flow, error: error)
             } else {
-                self.withStreamChannel(of: flow) { $0.disconnected(error: error, in: &$1) }
+                self.streamChannelDisconnected(flow: flow, error: error)
             }
         case .disconnected(nil, let error):
             self.connectionDisconnected(error: error)
@@ -1212,6 +1218,31 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         body(streamChannel, &context)
     }
 
+    /// A stream channel's flow disconnected, which closes the channel, whether or not it has
+    /// detached from the flow since.
+    private func streamChannelDisconnected(flow: StandaloneFlowID, error: NetworkError?) {
+        let streamChannel = self.streamChannelsByFlow[flow] ?? self.detachedStreamChannels.removeValue(forKey: flow)
+        guard let streamChannel else {
+            return
+        }
+        var context = StandaloneStreamChannelBackend.Context()
+        streamChannel.disconnected(error: error, in: &context)
+    }
+
+    /// Forgets the stream channels that detached as the driver took the connection's events, and
+    /// closes those their flow's disconnect didn't: the connection reports none for a flow released
+    /// before it disconnected.
+    private func closeDetachedStreamChannels() {
+        if self.detachedStreamChannels.isEmpty {
+            return
+        }
+        var context = StandaloneStreamChannelBackend.Context()
+        for (_, streamChannel) in self.detachedStreamChannels {
+            streamChannel.closeIfNeeded(in: &context)
+        }
+        self.detachedStreamChannels.removeAll(keepingCapacity: true)
+    }
+
     /// A stream the local peer opened connected, which gave it its ID.
     private func streamChannelConnected(flow: StandaloneFlowID) {
         guard let streamChannel = self.streamChannelsByFlow[flow] else {
@@ -1271,9 +1302,11 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     }
 
     /// Detaches a stream channel from its flow, which the connection then releases: the flow's
-    /// events no longer reach the channel.
+    /// events no longer reach the channel, other than its disconnect, which closes it.
     func detachStreamChannel(from flow: StandaloneFlowID) {
-        self.streamChannelsByFlow.removeValue(forKey: flow)
+        if let streamChannel = self.streamChannelsByFlow.removeValue(forKey: flow) {
+            self.detachedStreamChannels[flow] = streamChannel
+        }
         self.advanceClockForCall()
         self.connection.teardown(flow: flow)
         self.afterCall()
