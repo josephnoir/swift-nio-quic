@@ -1101,17 +1101,17 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     }
 
     /// Aborts the stream's receive side, which sends STOP\_SENDING.
-    func abortInbound(_ flow: StandaloneFlowID, error: NetworkError?) {
+    func abortInbound(_ flow: StandaloneFlowID, error: NetworkError?) throws(NetworkError) {
         self.advanceClockForCall()
-        try? self.connection.abortInbound(flow: flow, error: error)
-        self.afterCall()
+        defer { self.afterCall() }
+        try self.connection.abortInbound(flow: flow, error: error)
     }
 
     /// Aborts the stream's send side, which sends RESET\_STREAM.
-    func abortOutbound(_ flow: StandaloneFlowID, error: NetworkError?) {
+    func abortOutbound(_ flow: StandaloneFlowID, error: NetworkError?) throws(NetworkError) {
         self.advanceClockForCall()
-        try? self.connection.abortOutbound(flow: flow, error: error)
-        self.afterCall()
+        defer { self.afterCall() }
+        try self.connection.abortOutbound(flow: flow, error: error)
     }
 
     /// Disconnects the stream and releases its flow, after which it takes no calls.

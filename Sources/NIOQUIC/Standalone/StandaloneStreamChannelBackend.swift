@@ -137,7 +137,7 @@ struct StandaloneStreamChannelBackend: QUICStreamChannelBackend {
     static func abortInbound(_ handler: Handler, error: NetworkError?, in context: inout Context) throws(NetworkError) {
         let (driver, flow) = (handler.backend.driver, handler.backend.flow)
         if let flow {
-            driver.abortInbound(flow, error: error)
+            try driver.abortInbound(flow, error: error)
         }
     }
 
@@ -145,7 +145,7 @@ struct StandaloneStreamChannelBackend: QUICStreamChannelBackend {
     {
         let (driver, flow) = (handler.backend.driver, handler.backend.flow)
         if let flow {
-            driver.abortOutbound(flow, error: error)
+            try driver.abortOutbound(flow, error: error)
         }
     }
 
