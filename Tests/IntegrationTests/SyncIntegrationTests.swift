@@ -1777,6 +1777,10 @@ final class SyncIntegrationTests: XCTestCase {
     }
 
     func testCollectConnectionIDs() async throws {
+        try XCTSkipIf(
+            QUICConnectionDriver.default == .standalone,
+            "Standalone connections don't issue or retire connection IDs until PR 3.1"
+        )
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
 
@@ -1888,6 +1892,10 @@ final class SyncIntegrationTests: XCTestCase {
 
     #if DEBUG  // Test only runs in Debug builds
     func testProtocolViolationOnReissuedConnectionID() async throws {
+        try XCTSkipIf(
+            QUICConnectionDriver.default == .standalone,
+            "Standalone connections don't issue or retire connection IDs until PR 3.1"
+        )
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -2081,6 +2089,10 @@ final class SyncIntegrationTests: XCTestCase {
     /// active SCID, the retirement is deferred until a new SCID is associated.
     #if DEBUG  // Test only runs in Debug builds
     func testBufferedConnectionIDDeletion() async throws {
+        try XCTSkipIf(
+            QUICConnectionDriver.default == .standalone,
+            "Standalone connections don't issue or retire connection IDs until PR 3.1"
+        )
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"

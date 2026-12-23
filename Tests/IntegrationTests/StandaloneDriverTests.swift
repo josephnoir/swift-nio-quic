@@ -88,22 +88,21 @@ struct StandaloneDriverTests {
 
     @available(anyAppleOS 27, *)
     @Test
-    func standaloneServesOnlyStreamTableConnectionsWithoutRetryOrQlog() {
+    func standaloneServesOnlyConnectionsWithoutRetryOrQlog() {
         let configuration = QUICConfiguration.forClient(
             verificationConfiguration: .x509Certificates(trustRootsFilePath: nil),
             applicationProtocols: []
         )
-        #expect(QUICConnectionDriver.standalone.resolved(for: configuration, usesStreamTable: true) == .standalone)
-        #expect(QUICConnectionDriver.standalone.resolved(for: configuration, usesStreamTable: false) == .swiftNetwork)
-        #expect(QUICConnectionDriver.swiftNetwork.resolved(for: configuration, usesStreamTable: true) == .swiftNetwork)
+        #expect(QUICConnectionDriver.standalone.resolved(for: configuration) == .standalone)
+        #expect(QUICConnectionDriver.swiftNetwork.resolved(for: configuration) == .swiftNetwork)
 
         var retry = configuration
         retry.sendRetry = true
-        #expect(QUICConnectionDriver.standalone.resolved(for: retry, usesStreamTable: true) == .swiftNetwork)
+        #expect(QUICConnectionDriver.standalone.resolved(for: retry) == .swiftNetwork)
 
         var qlog = configuration
         qlog.qLogConfiguration = QLogConfiguration(path: "/tmp")
-        #expect(QUICConnectionDriver.standalone.resolved(for: qlog, usesStreamTable: true) == .swiftNetwork)
+        #expect(QUICConnectionDriver.standalone.resolved(for: qlog) == .swiftNetwork)
     }
 }
 

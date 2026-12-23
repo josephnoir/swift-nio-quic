@@ -68,19 +68,18 @@ enum QUICConnectionDriver: Hashable, Sendable {
 
     /// The driver a connection with `configuration` runs on: this one, unless it is
     /// ``standalone`` and can't serve the configuration yet, in which case ``swiftNetwork``.
-    func resolved(for configuration: QUICConfiguration, usesStreamTable: Bool) -> Self {
+    func resolved(for configuration: QUICConfiguration) -> Self {
         switch self {
         case .swiftNetwork:
             return .swiftNetwork
         case .standalone:
-            return Self.standaloneSupports(configuration, usesStreamTable: usesStreamTable)
-                ? .standalone : .swiftNetwork
+            return Self.standaloneSupports(configuration) ? .standalone : .swiftNetwork
         }
     }
 
-    /// Whether ``standalone`` can serve a connection with `configuration`: only one whose streams run
-    /// on a stream table, which sends no Retry and writes no qlog.
-    static func standaloneSupports(_ configuration: QUICConfiguration, usesStreamTable: Bool) -> Bool {
-        usesStreamTable && !configuration.sendRetry && configuration.qLogConfiguration == nil
+    /// Whether ``standalone`` can serve a connection with `configuration`: only one that sends no
+    /// Retry and writes no qlog.
+    static func standaloneSupports(_ configuration: QUICConfiguration) -> Bool {
+        !configuration.sendRetry && configuration.qLogConfiguration == nil
     }
 }
