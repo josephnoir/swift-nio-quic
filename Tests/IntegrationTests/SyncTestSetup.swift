@@ -34,6 +34,7 @@ import XCTest
 ///   - noMoreConnections: Called when the handler becomes inactive and no
 ///     further connections will be accepted.
 ///   - driver: The driver of the server's connections.
+///   - initialMaxStreamsBidi: How many bidirectional streams the server lets a client open.
 @available(anyAppleOS 27, *)
 func createServerChannel(
     eventLoopGroup: any EventLoopGroup,
@@ -41,6 +42,7 @@ func createServerChannel(
     port: Int,
     logger: Logger,
     driver: QUICConnectionDriver = .default,
+    initialMaxStreamsBidi: Int = 8,
     maxDatagramFrameSize: Int = 65535,
     initialPacketSize: InitialPacketSize = .fixed(1200),
     udpChannelInitializer: @Sendable @escaping (any Channel) throws -> Void = { _ in },
@@ -59,6 +61,7 @@ func createServerChannel(
         applicationProtocols: ["http/0.9"]
     )
     quicConfiguration.keyLogPath = "/tmp/quic-sync-integration-tests-keylogs"
+    quicConfiguration.initialMaxStreamsBidi = initialMaxStreamsBidi
     quicConfiguration.maxDatagramFrameSize = maxDatagramFrameSize
     quicConfiguration.initialPacketSize = initialPacketSize
     return createQUICChannel(

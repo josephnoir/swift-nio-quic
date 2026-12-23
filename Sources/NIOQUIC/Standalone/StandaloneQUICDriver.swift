@@ -865,6 +865,9 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         if self.connectionStateMachine.isTerminating {
             return false
         }
+        // Read before the close: a connection that hasn't completed its handshake goes straight to
+        // closed, and its disconnect then tears nothing down.
+        let hasEstablishedConnection = self.connectionStateMachine.hasEstablishedConnection
         switch self.connectionStateMachine.initiateClose(
             sendApplicationClose: isApplicationClose,
             errorCode: errorCode,
@@ -889,16 +892,21 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
 
         self.advanceClockForCall()
         self.connection.disconnect(error: error)
+        if !hasEstablishedConnection {
+            self.tearDownStreamChannels()
+        }
         self.afterCall()
         return true
     }
 
-    /// Closes every stream channel whose stream connected.
+    /// Closes every stream channel whose stream connected, and fails the streams still opening.
     ///
     /// A connection with a stream table has none: the table closes its streams.
     ///
     /// - Returns: The stream channels' close futures.
     func closeAllStreams() -> [EventLoopFuture<Void>] {
+        // A forced close doesn't wait for the connection's disconnect, which tears them down.
+        self.tearDownStreamChannels()
         if self.openStreamChannels.isEmpty {
             return []
         }
@@ -1219,7 +1227,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     }
 
     /// A stream channel's flow disconnected, which closes the channel, whether or not it has
-    /// detached from the flow since.
+    /// detached from the flow since. A stream still opening fails.
     private func streamChannelDisconnected(flow: StandaloneFlowID, error: NetworkError?) {
         let streamChannel = self.streamChannelsByFlow[flow] ?? self.detachedStreamChannels.removeValue(forKey: flow)
         guard let streamChannel else {
@@ -1227,6 +1235,9 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         }
         var context = StandaloneStreamChannelBackend.Context()
         streamChannel.disconnected(error: error, in: &context)
+        if let onStreamReady = self.pendingOutboundStreams.removeValue(forKey: flow) {
+            self.channelDeliveries.append(.outboundStream(onStreamReady, .failure(ChannelError.ioOnClosedChannel)))
+        }
     }
 
     /// Forgets the stream channels that detached as the driver took the connection's events, and
@@ -1277,8 +1288,17 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     }
 
     /// Stops every stream channel as the connection goes away, and fails the streams still opening.
+    /// Only the first call does anything: the connection takes no stream channels after it.
     private func tearDownStreamChannels() {
+        if self.areStreamChannelsClosed {
+            return
+        }
         self.areStreamChannelsClosed = true
+        if self.openStreamChannels.isEmpty && self.pendingOutboundStreams.isEmpty {
+            return
+        }
+        // As a stream channel's call: the connection's events wait until the channels are stopped.
+        self.enterStreamChannelCall()
         var context = StandaloneStreamChannelBackend.Context()
         for (_, streamChannel) in self.openStreamChannels {
             streamChannel.stop(detachFromLowerProtocol: true, in: &context)
@@ -1292,6 +1312,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
             self.channelDeliveries.append(.outboundStream(onStreamReady, .failure(ChannelError.ioOnClosedChannel)))
         }
         self.pendingOutboundStreams.removeAll()
+        self.leaveStreamChannelCall()
     }
 
     /// Disconnects a stream channel's stream, which closes it once both directions are done.
