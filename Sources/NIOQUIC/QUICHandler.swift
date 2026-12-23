@@ -272,6 +272,7 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                     try StandaloneQUICDriver<Consumer>.client(
                         configuration: self.quicConfiguration,
                         sourceConnectionID: sourceConnectionID,
+                        statelessResetTokenGenerator: self.statelessResetTokenGenerator,
                         serverName: serverName,
                         asyncVerifier: asyncVerifierRunner?.asyncVerifier,
                         localAddress: localAddress,

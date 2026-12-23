@@ -109,7 +109,9 @@ extension QUICConnectionChannel.Connection where Consumer: ~Copyable {
         switch self {
         case .live(let connection):
             try connection.requestAssociationOfConnectionID(connectionID)
-        case .standalone, .test:
+        case .standalone(let connection):
+            connection.requestAssociationOfConnectionID(connectionID)
+        case .test:
             throw ChannelError.operationUnsupported
         }
     }
@@ -119,7 +121,9 @@ extension QUICConnectionChannel.Connection where Consumer: ~Copyable {
         switch self {
         case .live(let connection):
             try connection.requestRetirementOfConnectionID(connectionID)
-        case .standalone, .test:
+        case .standalone(let connection):
+            connection.requestRetirementOfConnectionID(connectionID)
+        case .test:
             throw ChannelError.operationUnsupported
         }
     }
@@ -133,7 +137,9 @@ extension QUICConnectionChannel.Connection where Consumer: ~Copyable {
         switch self {
         case .live(let connection):
             return connection._forTesting_withSourceConnectionIDs(body)
-        case .standalone, .test:
+        case .standalone(let connection):
+            return connection._forTesting_withSourceConnectionIDs(body)
+        case .test:
             throw ChannelError.operationUnsupported
         }
     }

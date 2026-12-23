@@ -81,6 +81,11 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// the channel reports.
     private var connectionStateMachine = QUICConnectionStateMachine()
 
+    /// The connection IDs that route the peer's packets to the connection.
+    private var sourceConnectionIDs: QUICSourceConnectionIDs
+    /// Derives the stateless reset token announced with each connection ID.
+    private let statelessResetTokenGenerator: any QUICStatelessResetToken.Generator
+
     /// Where outbound datagrams are built, and their buffers recycled.
     private let framePool: FramePool
     /// Groups the outbound datagrams into runs for the transport.
@@ -147,6 +152,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     private init(
         connection: consuming StandaloneQUICConnection,
         role: Role,
+        sourceConnectionID: QUICConnectionID,
+        statelessResetTokenGenerator: any QUICStatelessResetToken.Generator,
         localAddress: SocketAddress,
         remoteAddress: SocketAddress,
         framePool: FramePool,
@@ -170,6 +177,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         self.areStreamChannelsClosed = false
         self.hasDroppedChannel = false
         self.channelView = nil
+        self.sourceConnectionIDs = QUICSourceConnectionIDs(initial: sourceConnectionID)
+        self.statelessResetTokenGenerator = statelessResetTokenGenerator
         self.framePool = framePool
         self.coalescer = GSOCoalescer(remoteAddress: remoteAddress, framePool: framePool, maxSegments: maxSegments)
         self.inbound = FrameArray(capacity: 16)
@@ -195,6 +204,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// - Parameters:
     ///   - configuration: The connection's configuration.
     ///   - sourceConnectionID: The client's source connection ID.
+    ///   - statelessResetTokenGenerator: Derives the stateless reset tokens announced with new
+    ///     connection IDs.
     ///   - serverName: The server name the server's certificate is verified for.
     ///   - asyncVerifier: Verifies the server's identity when using X.509 authentication.
     ///   - localAddress: The address the connection sends from.
@@ -206,6 +217,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     static func client(
         configuration: QUICConfiguration,
         sourceConnectionID: QUICConnectionID,
+        statelessResetTokenGenerator: any QUICStatelessResetToken.Generator,
         serverName: String?,
         asyncVerifier: AsyncVerifier?,
         localAddress: SocketAddress,
@@ -230,6 +242,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             configuration: configuration,
             role: .client,
             sourceConnectionID: sourceConnectionID,
+            statelessResetTokenGenerator: statelessResetTokenGenerator,
             statelessResetToken: nil,
             localAddress: localAddress,
             remoteAddress: remoteAddress,
@@ -244,8 +257,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     /// - Parameters:
     ///   - configuration: The connection's configuration.
     ///   - sourceConnectionID: The server's source connection ID.
-    ///   - statelessResetTokenGenerator: Derives the stateless reset token sent with the connection
-    ///     ID.
+    ///   - statelessResetTokenGenerator: Derives the stateless reset tokens sent with the connection
+    ///     ID and announced with new ones.
     ///   - authenticator: Verifies the client's identity, if the server asks for one.
     ///   - localAddress: The address the connection sends from.
     ///   - remoteAddress: The address of the client.
@@ -290,6 +303,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             configuration: configuration,
             role: .server,
             sourceConnectionID: sourceConnectionID,
+            statelessResetTokenGenerator: statelessResetTokenGenerator,
             statelessResetToken: statelessResetToken,
             localAddress: localAddress,
             remoteAddress: remoteAddress,
@@ -304,6 +318,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         configuration: QUICConfiguration,
         role: Role,
         sourceConnectionID: QUICConnectionID,
+        statelessResetTokenGenerator: any QUICStatelessResetToken.Generator,
         statelessResetToken: SwiftNetwork.QUICStatelessResetToken?,
         localAddress: SocketAddress,
         remoteAddress: SocketAddress,
@@ -356,6 +371,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         let driver = StandaloneQUICDriver(
             connection: connection,
             role: role,
+            sourceConnectionID: sourceConnectionID,
+            statelessResetTokenGenerator: statelessResetTokenGenerator,
             localAddress: localAddress,
             remoteAddress: remoteAddress,
             framePool: framePool,
@@ -578,6 +595,10 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
                     self.channelView?.datagramRead(datagram)
                 case .datagramError(let error):
                     self.channelView?.datagramError(error)
+                case .connectionIDAssociated(let connectionID):
+                    self.channelView?.connectionIDAssociated(connectionID)
+                case .connectionIDRetired(let connectionID):
+                    self.channelView?.connectionIDRetired(connectionID)
                 case .streamChannel(let streamChannel, let event):
                     streamChannel.deliver(event)
                 case .outboundStream(let onStreamReady, let result):
@@ -657,8 +678,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             self.connectionDisconnected(error: error)
         case .outboundDataReady:
             self.outputReady = true
-        case .network:
-            ()  // Connection IDs and paths: the driver issues no connection IDs and keeps one path.
+        case .network(let event):
+            self.handleNetworkEvent(event)
         case .pathRemoved:
             ()  // The driver keeps only the primary path, which the connection never removes.
         case .inboundDataAvailable(nil), .outboundRoomAvailable(nil), .inboundAborted(nil, _),
@@ -676,6 +697,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         }
         // The channel sends the datagrams written before the handshake once it knows the peer's size.
         self.channelDeliveries.append(.handshakeCompleted(peerMaxDatagramFrameSize: self.peerMaxDatagramFrameSize()))
+        self.announceConnectionIDs()
     }
 
     /// The peer's advertised `max_datagram_frame_size`, `0` if it accepts no datagrams or the driver
@@ -721,6 +743,148 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         }
     }
 
+    // MARK: - Connection IDs
+
+    /// A connection-level event from QUIC. The driver keeps the handler's routing in step with the
+    /// connection IDs.
+    private func handleNetworkEvent(_ event: NetworkProtocolEvent) {
+        guard let quicEvent = event.quicEvent else {
+            return
+        }
+        switch quicEvent {
+        case .newInboundConnectionID(let connectionID):
+            self.associateConnectionID(QUICConnectionID(connectionID))
+        case .retiredInboundConnectionID(let connectionID):
+            self.retireConnectionID(QUICConnectionID(connectionID))
+        case .newOutboundConnectionID, .retiredOutboundConnectionID, .earlyDataRejected,
+            .maxStreamsLimitBidirectionalUpdated, .maxStreamsLimitUnidirectionalUpdated,
+            .receivedRemoteTransportParameters, .remoteBidirectionalStreamsBlocked,
+            .remoteUnidirectionalStreamsBlocked:
+            ()
+        case .pathCIDAssigned, .pathChanged, .pathValidated, .pathUnreachable, .pathCurrent:
+            ()  // The driver keeps only the primary path.
+        }
+    }
+
+    /// Announces as many connection IDs as the peer takes, once the handshake completes.
+    private func announceConnectionIDs() {
+        let peerLimit = self.connection.getConnectionMetadata()?.connectionMetadata?.activeConnectionIDLimit
+        switch QUICSourceConnectionIDs.decideCIDAnnouncementCount(
+            peerAnnouncedLimit: peerLimit,
+            localAnnouncementCap: QUICSourceConnectionIDs.maximumAnnouncedConnectionIDs
+        ) {
+        case .announce(let count):
+            for _ in 0..<count {
+                self.announceNewConnectionID()
+            }
+        case .closeTransportParameterError(let reason):
+            self.scheduleClose(error: .transportParameterError, reason: reason)
+        }
+    }
+
+    /// Announces a new connection ID to the peer, unless the connection's IDs are zero-length.
+    private func announceNewConnectionID() {
+        guard let channelView = self.channelView else {
+            return
+        }
+        let connectionID = channelView.generateID()
+        // Connections with a 0-length connection ID cannot announce new connection IDs.
+        if connectionID.length > 0 {
+            self.announce(connectionID)
+        }
+    }
+
+    /// Announces `connectionID` to the peer. The connection reports it back, which associates it.
+    private func announce(_ connectionID: QUICConnectionID) {
+        let quicEvent = QUICApplicationEvent.announceNewInboundConnectionID(
+            SwiftNetwork.QUICConnectionID(connectionID),
+            statelessResetToken: self.statelessResetTokenGenerator.token(for: connectionID).token
+        )
+        self.connection.applicationEvent(ApplicationEvent(quicEvent: quicEvent))
+    }
+
+    /// The connection announced `connectionID`: route it to the connection.
+    private func associateConnectionID(_ connectionID: QUICConnectionID) {
+        guard let channelView = self.channelView else {
+            return  // The channel has gone inactive, and its routes with it.
+        }
+        switch self.sourceConnectionIDs.associate(connectionID, with: channelView) {
+        case .associated:
+            self.channelDeliveries.append(.connectionIDAssociated(connectionID))
+            // The peer may have retired the last ID before this one arrived.
+            if let deferredID = self.sourceConnectionIDs.takeDeferredRetirement() {
+                self.retireConnectionID(deferredID)
+            }
+        case .alreadyAssociated:
+            self.logger.trace("Connection ID \(connectionID) is already associated with this connection")
+        case .reissued:
+            self.logger.error("Retired connection ID \(connectionID) was issued again")
+            self.scheduleClose(
+                error: .protocolViolation,
+                reason: "Protocol violation: The same connection ID must not be issued more than once"
+            )
+        case .rejected:
+            self.logger.error("Failed to associate connection ID \(connectionID)")
+            self.scheduleClose(
+                error: .internalError,
+                reason: "Internal server error: Failed to add extra connection ID"
+            )
+        }
+    }
+
+    /// The peer retired `connectionID`: stop routing it to the connection, and announce another.
+    private func retireConnectionID(_ connectionID: QUICConnectionID) {
+        guard let channelView = self.channelView else {
+            return  // The channel has gone inactive, and its routes with it.
+        }
+        switch self.sourceConnectionIDs.retire(connectionID, with: channelView) {
+        case .retired:
+            self.channelDeliveries.append(.connectionIDRetired(connectionID))
+            self.announceNewConnectionID()
+        case .notAssociated:
+            self.logger.trace("Connection ID \(connectionID) is not associated with this connection")
+        case .deferred:
+            self.logger.trace("Retiring connection ID \(connectionID), the only one, once another is associated")
+        case .rejected:
+            self.logger.error("Failed to retire connection ID \(connectionID)")
+            self.scheduleClose(error: .internalError, reason: "Internal server error: Failed to retire connection ID")
+        }
+    }
+
+    /// Closes the connection on the next loop tick: an event can't close it while the driver takes
+    /// the connection's events.
+    private func scheduleClose(error: QUICTransportErrorCode, reason: String) {
+        self.eventLoop.assumeIsolatedUnsafeUnchecked().execute {
+            _ = self.close(isApplicationClose: false, errorCode: error.rawValue, reason: reason)
+        }
+    }
+
+    /// Announces `connectionID` to the peer, which can then reach the connection with it.
+    ///
+    /// - Precondition: `connectionID` must be longer than 0 bytes.
+    func requestAssociationOfConnectionID(_ connectionID: QUICConnectionID) {
+        assert(connectionID.length > 0)
+        self.advanceClockForCall()
+        self.announce(connectionID)
+        self.afterCall()
+    }
+
+    /// Retires `connectionID`, which the connection uses to reach the peer.
+    func requestRetirementOfConnectionID(_ connectionID: QUICConnectionID) {
+        let quicEvent = QUICApplicationEvent.retireOutboundConnectionID(SwiftNetwork.QUICConnectionID(connectionID))
+        self.advanceClockForCall()
+        self.connection.applicationEvent(ApplicationEvent(quicEvent: quicEvent))
+        self.afterCall()
+    }
+
+    #if DEBUG
+    /// Runs `body` with the connection's source connection IDs, which it may change without telling
+    /// the registrar.
+    func _forTesting_withSourceConnectionIDs<Value>(_ body: (inout QUICSourceConnectionIDs) -> Value) -> Value {
+        body(&self.sourceConnectionIDs)
+    }
+    #endif
+
     // MARK: - Channel
 
     /// Sets the connection channel. Call once the channel exists, before any packet is fed in.
@@ -757,7 +921,8 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
         // What the stream channels are told is still delivered: they may close after this.
         self.channelDeliveries.removeAll { delivery in
             switch delivery {
-            case .handshakeCompleted, .closed, .datagramRead, .datagramError:
+            case .handshakeCompleted, .closed, .datagramRead, .datagramError, .connectionIDAssociated,
+                .connectionIDRetired:
                 true
             case .streamChannel, .outboundStream:
                 false
@@ -1411,6 +1576,10 @@ private enum StandaloneChannelDelivery {
     case datagramRead(ByteBuffer)
     /// Sending datagrams failed, for an `errorCaught`.
     case datagramError(any Error)
+    /// The connection associated a connection ID with itself, for a `QUICSCIDAssociatedEvent`.
+    case connectionIDAssociated(QUICConnectionID)
+    /// The connection retired one of its connection IDs, for a `QUICSCIDRetiredEvent`.
+    case connectionIDRetired(QUICConnectionID)
     /// What a stream channel's pipeline is told.
     case streamChannel(StandaloneStreamChannel, QUICStreamChannelEvent)
     /// A stream channel the local peer opened connected, or failed to.
