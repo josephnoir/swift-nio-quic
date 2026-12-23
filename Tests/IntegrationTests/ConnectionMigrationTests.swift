@@ -24,7 +24,7 @@ import Testing
 @Suite(.timeLimit(.minutes(1)))
 struct ConnectionMigrationTests {
     @available(anyAppleOS 27, *)
-    @Test
+    @Test(.needsMigration)
     func clientContinuesConnectionFromNewAddress() async throws {
         try await Self.withConnectedPeers { peers in
             // The client's socket "rebinds": its packets now come from a new port and its old address is gone.
@@ -40,7 +40,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
+    @Test(.needsMigration)
     func clientMigratesToTwoNewAddresses() async throws {
         try await Self.withConnectedPeers { peers in
             for _ in 0..<2 {
@@ -54,7 +54,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test(.enabled { await Self.isDualStackAvailable() })
+    @Test(.needsMigration, .enabled { await Self.isDualStackAvailable() })
     func dualStackServerFollowsClientToTwoNewAddresses() async throws {
         try await Self.withConnectedPeers(serverHost: "::") { peers in
             for _ in 0..<2 {
@@ -72,7 +72,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
+    @Test(.needsMigration)
     func clientMigratesBackToItsFirstAddress() async throws {
         try await Self.withConnectedPeers { peers in
             let newSocket = try await peers.makeClientSocket()
@@ -87,7 +87,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func clientReturnsBeforeItsNewAddressIsValidated() async throws {
+    @Test(.needsMigration) func clientReturnsBeforeItsNewAddressIsValidated() async throws {
         try await Self.withConnectedPeers { peers in
             // The client never receives on the new socket, so it never answers the server's PATH_CHALLENGE there.
             let newSocket = try await peers.makeClientSocket(receives: false)
@@ -105,7 +105,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func clientHopsThroughAddressesItNeverReceivesOn() async throws {
+    @Test(.needsMigration) func clientHopsThroughAddressesItNeverReceivesOn() async throws {
         try await Self.withConnectedPeers { peers in
             // Rotate a few addresses, but don't use them.
             for _ in 0..<5 {
@@ -120,7 +120,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func serverLimitsWhatItSendsToAnUnvalidatedAddress() async throws {
+    @Test(.needsMigration) func serverLimitsWhatItSendsToAnUnvalidatedAddress() async throws {
         try await Self.withConnectedPeers { peers in
             // The client never receives on the new socket, so the server never validates its address.
             let newSocket = try await peers.makeClientSocket(receives: false)
@@ -139,7 +139,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func clientCloseReachesServerAfterMigration() async throws {
+    @Test(.needsMigration) func clientCloseReachesServerAfterMigration() async throws {
         try await Self.withConnectedPeers { peers in
             let newSocket = try await peers.makeClientSocket()
             try await peers.rebindClient(to: newSocket)
@@ -205,7 +205,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func serverReportsTheClientsNewAddressAndItsValidation() async throws {
+    @Test(.needsMigration) func serverReportsTheClientsNewAddressAndItsValidation() async throws {
         try await Self.withConnectedPeers { peers in
             let newSocket = try await peers.makeClientSocket()
             try await peers.rebindClient(to: newSocket)
@@ -224,7 +224,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func serverRevalidatesTheClientsFirstAddressOnReturn() async throws {
+    @Test(.needsMigration) func serverRevalidatesTheClientsFirstAddressOnReturn() async throws {
         try await Self.withConnectedPeers { peers in
             let newSocket = try await peers.makeClientSocket()
             try await peers.rebindClient(to: newSocket)
@@ -252,7 +252,7 @@ struct ConnectionMigrationTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func serverReportsTheClientsReturnBeforeItsNewAddressIsValidated() async throws {
+    @Test(.needsMigration) func serverReportsTheClientsReturnBeforeItsNewAddressIsValidated() async throws {
         try await Self.withConnectedPeers { peers in
             // The client never receives on the new socket, so it never answers the server's PATH_CHALLENGE there.
             let newSocket = try await peers.makeClientSocket(receives: false)
@@ -630,5 +630,18 @@ private final class ByteCounter: ChannelDuplexHandler {
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         self.sentBytes += self.unwrapOutboundIn(data).data.readableBytes
         context.write(data, promise: promise)
+    }
+}
+
+extension Trait where Self == ConditionTrait {
+    /// Skips a test of connection migration when every connection runs on the standalone driver,
+    /// which doesn't migrate until PR 3.3.
+    fileprivate static var needsMigration: Self {
+        .disabled("Standalone connections don't migrate until PR 3.3") {
+            if #available(anyAppleOS 27, *) {
+                return QUICConnectionDriver.default == .standalone
+            }
+            return false
+        }
     }
 }

@@ -341,7 +341,9 @@ final class QUICProtocolStackTests: XCTestCase {
         let (serverChannel, serverMultiplexer) = try await buildServerChannel(
             logger: loggers.serverLogger,
             onInboundStream: { streamChannel in
-                let bufferedBytes = (streamChannel as? SwiftNetworkStreamChannel)?._testOnly_bufferedReadBytes
+                let bufferedBytes =
+                    (streamChannel as? SwiftNetworkStreamChannel)?._testOnly_bufferedReadBytes
+                    ?? (streamChannel as? StandaloneStreamChannel<QUICStreamChannels>)?._testOnly_bufferedReadBytes
                 bufferedBytesInInitializer.withLockedValue { $0 = bufferedBytes }
             }
         )

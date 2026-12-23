@@ -249,10 +249,7 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                 return logger
             }()
             let quicConnection: CreatedConnection
-            switch self.connectionDriver.resolved(
-                for: self.quicConfiguration,
-                usesStreamTable: self.makeConsumer != nil
-            ) {
+            switch self.connectionDriver.resolved(for: self.quicConfiguration) {
             case .swiftNetwork:
                 // The context is set when the channel becomes active so force unwrapping is okay here
                 quicConnection = .swiftNetwork(
@@ -280,7 +277,8 @@ public final class QUICHandler<Consumer: QUICStreamConsumer & ~Copyable> {
                         localAddress: localAddress,
                         remoteAddress: remoteAddress,
                         eventLoop: self.context!.eventLoop,
-                        logger: connectionLogger
+                        logger: connectionLogger,
+                        usesStreamTable: self.makeConsumer != nil
                     )
                 )
             }
@@ -1067,7 +1065,7 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
         )
         let quicConnection: CreatedConnection
         do {
-            switch self.connectionDriver.resolved(for: configuration, usesStreamTable: self.makeConsumer != nil) {
+            switch self.connectionDriver.resolved(for: configuration) {
             case .swiftNetwork:
                 // The context is set when the channel becomes active so force unwrapping is okay here
                 quicConnection = .swiftNetwork(
@@ -1094,7 +1092,8 @@ extension QUICHandler: ChannelInboundHandler where Consumer: ~Copyable {
                         localAddress: localAddress,
                         remoteAddress: addressedEnvelope.remoteAddress,
                         eventLoop: self.context!.eventLoop,
-                        logger: connectionLogger
+                        logger: connectionLogger,
+                        usesStreamTable: self.makeConsumer != nil
                     )
                 )
             }

@@ -1146,8 +1146,25 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
                 promise.fail(error)
             }
 
-        case .standalone, .test:
-            // A standalone connection serves streams through its stream table only, so far.
+        case .standalone(let driver):
+            do {
+                try driver.createOutboundStream(type: type, connectionChannel: self) { result in
+                    switch result {
+                    case .success(let (streamID, stream)):
+                        stream.initializeOutbound(
+                            streamID: streamID,
+                            initializer: initializer,
+                            promise: promise
+                        )
+                    case .failure(let error):
+                        promise.fail(error)
+                    }
+                }
+            } catch {
+                promise.fail(error)
+            }
+
+        case .test:
             promise.fail(ChannelError.operationUnsupported)
         }
 
