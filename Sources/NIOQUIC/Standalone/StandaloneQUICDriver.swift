@@ -606,7 +606,7 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
             if let streamTable = self.streamTable {
                 outcome = streamTable.standaloneInboundStream(flow: flow, id: id)
             } else {
-                outcome = self.inboundStreamChannel(flow: flow, id: id) ? .accepted : .refused
+                outcome = self.inboundStreamChannel(flow: flow, id: id)
             }
             switch outcome {
             case .accepted:
@@ -1201,13 +1201,13 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
     /// The peer opened a stream: its stream channel goes to the connection channel, which runs its
     /// initializer as the read loop ends.
     ///
-    /// - Returns: Whether the stream was taken, `false` once the connection has gone away.
-    private func inboundStreamChannel(flow: StandaloneFlowID, id: QUICStreamID) -> Bool {
+    /// - Returns: Whether the stream was taken: it's refused once the connection has gone away.
+    private func inboundStreamChannel(flow: StandaloneFlowID, id: QUICStreamID) -> StandaloneInboundStreamOutcome {
         if self.areStreamChannelsClosed {
-            return false
+            return .refused
         }
         guard let channelView = self.channelView else {
-            return false
+            return .refused
         }
         let streamChannel = self.makeStreamChannel(flow: flow, id: id, connectionChannel: channelView.channel)
         // A stream the peer opened is connected as it's reported.
@@ -1216,7 +1216,7 @@ extension StandaloneQUICDriver where Consumer: ~Copyable {
         streamChannel.connected(streamID: id, in: &context)
         // Only queues it: the initializer runs once its `channelActive` was delivered.
         channelView.newInboundStream(id: id, channel: streamChannel)
-        return true
+        return .accepted
     }
 
     /// Runs `body` with the stream channel of `flow`, if it has one, for an event of the flow.
@@ -1385,7 +1385,8 @@ extension StandaloneQUICDriver: QUICConnectionProtocol where Consumer: ~Copyable
 enum StandaloneInboundStreamOutcome {
     /// It was taken, to be presented to the consumer.
     case accepted
-    /// It was refused, as the stream table has closed: the driver closes the stream.
+    /// It was refused, as the stream table or the connection's stream channels have closed: the
+    /// driver closes the stream.
     case refused
 }
 
