@@ -187,7 +187,8 @@ extension QUICStreamTable where Consumer: ~Copyable {
         on driver: StandaloneQUICDriver<Consumer>
     ) {
         if transport.pointee.core.sendResetStream(code: code), let flow = transport.pointee.standaloneFlow {
-            driver.abortOutbound(flow, error: NetworkError(quicApplicationError: code.rawValue))
+            // Throws only if the connection has already torn the send side down.
+            try? driver.abortOutbound(flow, error: NetworkError(quicApplicationError: code.rawValue))
         }
     }
 
@@ -197,7 +198,8 @@ extension QUICStreamTable where Consumer: ~Copyable {
         on driver: StandaloneQUICDriver<Consumer>
     ) {
         if transport.pointee.core.sendStopSending(code: code), let flow = transport.pointee.standaloneFlow {
-            driver.abortInbound(flow, error: NetworkError(quicApplicationError: code.rawValue))
+            // Throws only if the connection has already torn the receive side down.
+            try? driver.abortInbound(flow, error: NetworkError(quicApplicationError: code.rawValue))
         }
     }
 
