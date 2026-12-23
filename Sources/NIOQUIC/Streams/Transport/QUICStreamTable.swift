@@ -402,12 +402,15 @@ extension QUICStreamTable where Consumer: ~Copyable {
     ) {
         guard let transport = self._transportStates.pointer(for: handle) else { return }
 
-        if transport.pointee.core.receiveStopSending(code: code) {
+        switch transport.pointee.core.receiveStopSending(code: code) {
+        case .sendResetStream:
             self.abortOutbound(
                 of: transport,
                 error: NetworkError(quicApplicationError: code.rawValue),
                 in: &eventContext
             )
+        case .ignore:
+            ()
         }
         transport.pointee.stopSendingCode = code
 
@@ -762,12 +765,15 @@ extension QUICStreamTable where Consumer: ~Copyable {
     @usableFromInline
     func sendResetStream(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
         self.withEventContext { eventContext in
-            if transport.pointee.core.sendResetStream(code: code) {
+            switch transport.pointee.core.sendResetStream(code: code) {
+            case .sendResetStream:
                 self.abortOutbound(
                     of: transport,
                     error: NetworkError(quicApplicationError: code.rawValue),
                     in: &eventContext
                 )
+            case .ignore:
+                ()
             }
         }
     }
@@ -776,12 +782,15 @@ extension QUICStreamTable where Consumer: ~Copyable {
     @usableFromInline
     func sendStopSending(_ transport: UnsafeMutablePointer<QUICStreamTransportState>, code: QUICApplicationErrorCode) {
         self.withEventContext { eventContext in
-            if transport.pointee.core.sendStopSending(code: code) {
+            switch transport.pointee.core.sendStopSending(code: code) {
+            case .sendStopSending:
                 self.abortInbound(
                     of: transport,
                     error: NetworkError(quicApplicationError: code.rawValue),
                     in: &eventContext
                 )
+            case .ignore:
+                ()
             }
         }
     }

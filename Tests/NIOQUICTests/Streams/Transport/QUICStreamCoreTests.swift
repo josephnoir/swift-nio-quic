@@ -300,8 +300,8 @@ struct QUICStreamCoreTests {
         let first = core.sendResetStream(code: QUICApplicationErrorCode(3)!)
         let second = core.sendResetStream(code: QUICApplicationErrorCode(3)!)
 
-        #expect(first)
-        #expect(!second)
+        #expect(first == .sendResetStream)
+        #expect(second == .ignore)
         let stillQueued = core._forTesting_hasPendingWrites
         #expect(!stillQueued)
 
@@ -317,8 +317,8 @@ struct QUICStreamCoreTests {
         let first = core.sendStopSending(code: QUICApplicationErrorCode(3)!)
         let second = core.sendStopSending(code: QUICApplicationErrorCode(3)!)
 
-        #expect(first)
-        #expect(!second)
+        #expect(first == .sendStopSending)
+        #expect(second == .ignore)
         let nothingHeld = core.holdsNothing
         #expect(nothingHeld)
 
@@ -334,8 +334,8 @@ struct QUICStreamCoreTests {
         let first = core.receiveStopSending(code: QUICApplicationErrorCode(3)!)
         let second = core.receiveStopSending(code: QUICApplicationErrorCode(3)!)
 
-        #expect(first)
-        #expect(!second)
+        #expect(first == .sendResetStream)
+        #expect(second == .ignore)
         let stillQueued = core._forTesting_hasPendingWrites
         #expect(!stillQueued)
 
@@ -350,8 +350,8 @@ struct QUICStreamCoreTests {
         let reset = core.sendResetStream(code: QUICApplicationErrorCode(3)!)
         let stopSending = core.sendStopSending(code: QUICApplicationErrorCode(3)!)
 
-        #expect(!reset)
-        #expect(!stopSending)
+        #expect(reset == .ignore)
+        #expect(stopSending == .ignore)
 
         core.close(error: nil)
     }

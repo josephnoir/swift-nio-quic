@@ -125,31 +125,39 @@ extension QUICStreamCore {
         }
     }
 
+    /// What the caller does on the stack once the core has taken the peer's STOP\_SENDING.
+    enum PeerStopSendingAction {
+        /// Answer it with RESET\_STREAM: abort the stream's send side on the stack, with the
+        /// peer's code.
+        case sendResetStream
+        /// Nothing: the send side has finished or was reset already, or there is none.
+        case ignore
+    }
+
     /// Records the peer's STOP\_SENDING, dropping what was queued if it is answered.
     ///
     /// - Parameter code: The application error code the peer sent.
-    /// - Returns: Whether to answer it with RESET\_STREAM: the caller then aborts the stream's send
-    ///   side on the stack, with `code`.
-    mutating func receiveStopSending(code: QUICApplicationErrorCode) -> Bool {
+    /// - Returns: What the caller does on the stack.
+    mutating func receiveStopSending(code: QUICApplicationErrorCode) -> PeerStopSendingAction {
         let action: QUICStreamStateMachine.ReceiveStopSendingAction
 
         do {
             action = try self.state.receiveStopSending(applicationErrorCode: code)
         } catch {
-            return false  // Not connected, or a direction with no send side.
+            return .ignore  // Not connected, or a direction with no send side.
         }
 
         switch action {
         case .sendReset:
             self.pendingWrites.finalizeAllFramesAsFailed()
-            return true
+            return .sendResetStream
         case .sendResetAndCloseStream:
             self.pendingWrites.finalizeAllFramesAsFailed()
-            return true
+            return .sendResetStream
         case .ignore(.alreadyFinished):
-            return false  // The send side finished cleanly; STOP_SENDING has nothing to stop.
+            return .ignore  // The send side finished cleanly; STOP_SENDING has nothing to stop.
         case .ignore(.alreadyReset):
-            return false  // RESET_STREAM has already gone out.
+            return .ignore  // RESET_STREAM has already gone out.
         }
     }
 }
@@ -568,44 +576,58 @@ extension QUICStreamCore {
 
 @available(anyAppleOS 27, *)
 extension QUICStreamCore {
+    /// What the caller does on the stack once the core has reset the stream's send side.
+    enum ResetStreamAction {
+        /// Send RESET\_STREAM: abort the stream's send side on the stack, with the code.
+        case sendResetStream
+        /// Nothing: the send side has finished or was reset already, or isn't connected.
+        case ignore
+    }
+
     /// Resets the send side of the stream, dropping what was queued.
     ///
     /// - Parameter code: The application error code to send in RESET\_STREAM.
-    /// - Returns: Whether to send RESET\_STREAM: the caller then aborts the stream's send side on the
-    ///   stack, with `code`.
-    mutating func sendResetStream(code: QUICApplicationErrorCode) -> Bool {
+    /// - Returns: What the caller does on the stack.
+    mutating func sendResetStream(code: QUICApplicationErrorCode) -> ResetStreamAction {
         let action: QUICStreamStateMachine.LocalResetAction
 
         do {
             action = try self.state.localReset(applicationErrorCode: code)
         } catch {
-            return false  // Not connected: there is no send side on the wire to reset.
+            return .ignore  // Not connected: there is no send side on the wire to reset.
         }
 
         switch action {
         case .sendReset:
             // RESET_STREAM abandons the stream's data, so nothing still queued is going out.
             self.pendingWrites.finalizeAllFramesAsFailed()
-            return true
+            return .sendResetStream
         case .ignore(.alreadyFinished):
-            return false  // Send side finished cleanly: RESET_STREAM would contradict the FIN.
+            return .ignore  // Send side finished cleanly: RESET_STREAM would contradict the FIN.
         case .ignore(.alreadyReset):
-            return false  // RESET_STREAM is not sent twice.
+            return .ignore  // RESET_STREAM is not sent twice.
         }
+    }
+
+    /// What the caller does on the stack once the core has closed the stream's receive side.
+    enum StopSendingAction {
+        /// Send STOP\_SENDING: abort the stream's receive side on the stack, with the code.
+        case sendStopSending
+        /// Nothing: the peer has finished or reset its side already, or it isn't connected.
+        case ignore
     }
 
     /// Closes the receive side of the stream, dropping what is held for the consumer.
     ///
     /// - Parameter code: The application error code to send in STOP_SENDING.
-    /// - Returns: Whether to send STOP\_SENDING: the caller then aborts the stream's receive side on
-    ///   the stack, with `code`.
-    mutating func sendStopSending(code: QUICApplicationErrorCode) -> Bool {
+    /// - Returns: What the caller does on the stack.
+    mutating func sendStopSending(code: QUICApplicationErrorCode) -> StopSendingAction {
         let action: QUICStreamStateMachine.CloseReadSideAction
 
         do {
             action = try self.state.closeReadSide()
         } catch {
-            return false  // Not connected: there is no receive side on the wire to stop.
+            return .ignore  // Not connected: there is no receive side on the wire to stop.
         }
 
         switch action {
@@ -614,13 +636,13 @@ extension QUICStreamCore {
             // this call.
             self.undeliveredReads.finalizeAllFramesAsFailed()
             self.finPending = false
-            return true
+            return .sendStopSending
         case .ignoreAlreadyClosed:
             // The peer already finished; STOP_SENDING has nothing to stop.
-            return false
+            return .ignore
         case .deliverPeerResetError:
             // The peer already reset the stream; it has stopped sending.
-            return false
+            return .ignore
         }
     }
 
