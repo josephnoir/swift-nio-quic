@@ -475,6 +475,11 @@ final class StandaloneQUICDriver<Consumer: QUICStreamConsumer & ~Copyable> {
     }
 
     private func rescheduleTimer() {
+        if self.hasDroppedChannel {
+            // The driver no longer drives the connection: a stream channel's late call mustn't
+            // re-arm the timer, which would keep the driver alive.
+            return
+        }
         guard let next = self.environment.nextTimerDeadline else {
             return
         }
