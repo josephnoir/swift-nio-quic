@@ -34,7 +34,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func datagramRoundTrip() async throws {
+    @Test(arguments: DriverPairing.all)
+    func datagramRoundTrip(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -51,6 +52,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
                     try connectionChannel.pipeline.syncOperations.addHandler(
@@ -80,7 +82,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         let (clientConnectionChannel, streamCreator) = try await connectOutbound(
@@ -113,7 +116,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func datagramRoundTripWaitingForReadComplete() async throws {
+    @Test(arguments: DriverPairing.all)
+    func datagramRoundTripWaitingForReadComplete(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -130,6 +134,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
                     try connectionChannel.pipeline.syncOperations.addHandler(
@@ -159,7 +164,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         let (clientConnectionChannel, streamCreator) = try await connectOutbound(
@@ -192,7 +198,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func datagramsSentBeforeConnectionEstablishmentAreBuffered() async throws {
+    @Test(arguments: DriverPairing.all)
+    func datagramsSentBeforeConnectionEstablishmentAreBuffered(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -208,6 +215,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
                     try connectionChannel.pipeline.syncOperations.addHandler(
@@ -228,7 +236,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         _ = try await connectOutbound(clientChannel, host: host, port: serverPort) { connectionChannel, _ in
@@ -249,7 +258,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func streamRoundTripWithDatagramsEnabled() async throws {
+    @Test(arguments: DriverPairing.all)
+    func streamRoundTripWithDatagramsEnabled(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -265,6 +275,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeSucceededVoidFuture()
             },
@@ -289,7 +300,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         let (_, streamCreator) = try await connectOutbound(clientChannel, host: host, port: serverPort)
@@ -317,7 +329,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func unidirectionalDatagramAdvertisement() async throws {
+    @Test(arguments: DriverPairing.all)
+    func unidirectionalDatagramAdvertisement(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -340,6 +353,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             maxDatagramFrameSize: .max,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
@@ -372,6 +386,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.clientLogger,
+            driver: drivers.client,
             maxDatagramFrameSize: 0
         ).get()
 
@@ -428,7 +443,8 @@ struct DatagramTests {
     /// A datagram larger than the peer's advertised `max_datagram_frame_size` is rejected locally,
     /// before it reaches the transport; the connection stays open and unrelated writes still work.
     @available(anyAppleOS 27, *)
-    @Test func oversizedDatagramIsDroppedAndConnectionStaysOpen() async throws {
+    @Test(arguments: DriverPairing.all)
+    func oversizedDatagramIsDroppedAndConnectionStaysOpen(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -454,6 +470,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             maxDatagramFrameSize: serverMaxDatagramFrameSize,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
@@ -484,7 +501,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         let (clientConnectionChannel, streamCreator) = try await connectOutbound(
@@ -537,14 +555,18 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test(arguments: [
-        (InitialPacketSize.fixed(1200), [6]),
-        (InitialPacketSize.fixed(1350), [1250, 6]),
-    ])
+    @Test(
+        arguments: DriverPairing.all,
+        [
+            (InitialPacketSize.fixed(1200), [6]),
+            (InitialPacketSize.fixed(1350), [1250, 6]),
+        ]
+    )
     func serverSendsLargeDatagramOnlyWithLargerInitialPacketSize(
-        serverInitialPacketSize: InitialPacketSize,
-        expectedSizes: [Int]
+        drivers: DriverPairing,
+        sizes: (serverInitialPacketSize: InitialPacketSize, expectedSizes: [Int])
     ) async throws {
+        let (serverInitialPacketSize, expectedSizes) = sizes
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -562,6 +584,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             initialPacketSize: serverInitialPacketSize,
             inboundConnectionInitializer: { connectionChannel, _ in
                 connectionChannel.eventLoop.makeCompletedFuture {
@@ -591,6 +614,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.clientLogger,
+            driver: drivers.client,
             initialPacketSize: 1350
         ).get()
 
@@ -623,7 +647,8 @@ struct DatagramTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test func serverPacketSizeMatchesClientInitial() async throws {
+    @Test(arguments: DriverPairing.all)
+    func serverPacketSizeMatchesClientInitial(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -644,6 +669,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             initialPacketSize: .matchingClientInitial(upTo: 1500),
             inboundConnectionInitializer: { connectionChannel, _ in
                 connectionChannel.eventLoop.makeCompletedFuture {
@@ -671,6 +697,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.clientLogger,
+            driver: drivers.client,
             initialPacketSize: 1350
         ).get()
 
@@ -719,7 +746,8 @@ struct DatagramTests {
     /// Unidirectional: a client's first bidirectional stream reuses the one the connection created
     /// up front, which attaches no new flow.
     @available(anyAppleOS 27, *)
-    @Test func streamOpenedFromADatagramReadOpens() async throws {
+    @Test(arguments: DriverPairing.all)
+    func streamOpenedFromADatagramReadOpens(drivers: DriverPairing) async throws {
         let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
         let loggers = getChannelLoggers()
         let host = "127.0.0.1"
@@ -735,6 +763,7 @@ struct DatagramTests {
             host: host,
             port: 0,
             logger: loggers.serverLogger,
+            driver: drivers.server,
             inboundConnectionInitializer: { connectionChannel, _ in
                 connectionChannel.eventLoop.makeCompletedFuture {
                     try connectionChannel.pipeline.syncOperations.addHandler(
@@ -759,7 +788,8 @@ struct DatagramTests {
             eventLoopGroup: eventLoopGroup,
             host: host,
             port: 0,
-            logger: loggers.clientLogger
+            logger: loggers.clientLogger,
+            driver: drivers.client
         ).get()
 
         let (clientConnectionChannel, _) = try await connectOutbound(
@@ -803,14 +833,21 @@ func connectOutbound(
         _ in connectionChannel.eventLoop.makeSucceededVoidFuture()
     }
 ) async throws -> (any Channel, QUICStreamCreator) {
-    try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self).flatMap { quicHandler in
-        quicHandler.createOutboundConnection(
-            serverName: "\(host):\(port)",
-            remoteAddress: try! .init(ipAddress: host, port: port),
-            connectionInitializer: connectionInitializer,
-            inboundStreamInitializer: { _ in fatalError() }
-        )
-    }.get()
+    let (connection, driver) = try await clientChannel.pipeline.handler(type: QUICHandler<QUICStreamChannels>.self)
+        .flatMap { quicHandler in
+            let driver = quicHandler.connectionDriver
+            return quicHandler.createOutboundConnection(
+                serverName: "\(host):\(port)",
+                remoteAddress: try! .init(ipAddress: host, port: port),
+                connectionInitializer: connectionInitializer,
+                inboundStreamInitializer: { _ in fatalError() }
+            ).map { connection in (connection, driver) }
+        }.get()
+    #if DEBUG
+    // A connection that fell back to another driver would test the wrong thing.
+    #expect((connection.0 as? QUICConnectionChannel<QUICStreamChannels>)?._forTesting_driver == driver)
+    #endif
+    return connection
 }
 
 /// Opens a bidirectional stream, writes `signal`, and waits for the server to report receipt via
