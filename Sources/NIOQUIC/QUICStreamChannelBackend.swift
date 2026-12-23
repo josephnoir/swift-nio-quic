@@ -39,6 +39,15 @@ enum QUICStreamChannelEvent {
     case completePromise(EventLoopPromise<Void>, Result<Void, any Error>)
 }
 
+/// What a ``QUICStreamChannelBackend``'s `detach` did.
+@available(anyAppleOS 27, *)
+enum QUICStreamChannelDetachOutcome {
+    /// The handler was attached to its stream, and is detached now.
+    case detached
+    /// The handler wasn't attached: it never was, or it detached already.
+    case wasNotAttached
+}
+
 /// The driver's side of a stream channel: the calls ``QUICChannelStreamHandler`` makes on its
 /// stream, and the queue its pipeline events wait in.
 ///
@@ -72,10 +81,13 @@ protocol QUICStreamChannelBackend: SendableMetatype {
 
     /// Detaches the handler from its stream.
     ///
-    /// - Returns: `true` if the handler was attached.
+    /// - Returns: Whether the handler was attached, and so is detached now.
     /// - Throws: If the driver failed to detach the handler, which was attached; it's detached all
     ///   the same.
-    static func detach(_ handler: Handler, in context: inout Context) throws(NetworkError) -> Bool
+    static func detach(
+        _ handler: Handler,
+        in context: inout Context
+    ) throws(NetworkError) -> QUICStreamChannelDetachOutcome
 
     /// Releases what the driver holds for the handler, once it's detached and its close completed.
     static func unregister(_ handler: Handler, in context: inout Context)

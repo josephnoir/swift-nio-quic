@@ -78,15 +78,18 @@ struct SwiftNetworkStreamChannelBackend: QUICStreamChannelBackend {
         }
     }
 
-    static func detach(_ handler: Handler, in context: inout Context) throws(NetworkError) -> Bool {
+    static func detach(
+        _ handler: Handler,
+        in context: inout Context
+    ) throws(NetworkError) -> QUICStreamChannelDetachOutcome {
         switch handler.swiftNetworkStreamHandle.invokeDetach() {
         case .proceed(let linkage, let identifier):
             try linkage.invokeDetach(for: identifier, in: &context)
-            return true
+            return .detached
         case .skipNotAttached:
-            return false
+            return .wasNotAttached
         case .skipAlreadyDetached:
-            return false
+            return .wasNotAttached
         }
     }
 

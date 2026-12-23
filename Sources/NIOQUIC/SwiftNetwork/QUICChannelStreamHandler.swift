@@ -554,15 +554,18 @@ final class QUICChannelStreamHandler<Backend: QUICStreamChannelBackend>: @unchec
 
     /// Detaches from the stream, then unregisters if the close already completed.
     private func detachFromStream(in eventContext: inout Backend.Context) {
-        let wasAttached: Bool
+        let outcome: QUICStreamChannelDetachOutcome
         do throws(NetworkError) {
-            wasAttached = try Backend.detach(self, in: &eventContext)
+            outcome = try Backend.detach(self, in: &eventContext)
         } catch {
             self.log("Failed to detach lower protocol: \(error)")
-            wasAttached = true  // A backend throws only for a handler that was attached.
+            outcome = .detached  // A backend throws only for a handler that was attached.
         }
-        if wasAttached {
+        switch outcome {
+        case .detached:
             self.unregisterIfCloseCompleted(in: &eventContext)
+        case .wasNotAttached:
+            ()
         }
     }
 
