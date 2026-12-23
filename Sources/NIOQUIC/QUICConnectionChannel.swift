@@ -390,31 +390,33 @@ extension QUICConnectionChannel: ChannelCore where Consumer: ~Copyable {
             )
 
         case let event as QUICRequestAssociateSCIDEvent:
-            self._connection.withLiveOnly(promise: promise) { connection in
-                try connection.requestAssociationOfConnectionID(event.scid)
-            }
+            // Evaluated first: `promise?` would skip the request without a promise.
+            let result = Result { try self._connection.requestAssociationOfConnectionID(event.scid) }
+            promise?.completeWith(result)
 
         case let event as QUICRequestRetireDCIDEvent:
-            self._connection.withLiveOnly(promise: promise) { connection in
-                try connection.requestRetirementOfConnectionID(event.dcid)
-            }
+            let result = Result { try self._connection.requestRetirementOfConnectionID(event.dcid) }
+            promise?.completeWith(result)
 
         #if DEBUG
         case let event as _QUICForTestingPoisonRetiredSCIDEvent:
-            self._connection.withLiveOnly(promise: promise) { connection in
-                connection._forTesting_addRetiredSCID(event.scid)
+            let result = Result {
+                try self._connection._forTesting_withSourceConnectionIDs { $0._forTesting_addRetired(event.scid) }
             }
+            promise?.completeWith(result)
 
         case let event as _QUICForTestingGetActiveSCIDsEvent:
-            self._connection.withLiveOnly(promise: promise) { connection in
-                let scids = connection._forTesting_getActiveSCIDs()
+            let result = Result {
+                let scids = try self._connection._forTesting_withSourceConnectionIDs { $0.active }
                 event.result.withLockedValue { $0 = scids }
             }
+            promise?.completeWith(result)
 
         case let event as _QUICForTestingRemoveActiveSCIDEvent:
-            self._connection.withLiveOnly(promise: promise) { connection in
-                connection._forTesting_removeFromActiveSCIDs(event.scid)
+            let result = Result {
+                try self._connection._forTesting_withSourceConnectionIDs { $0._forTesting_removeFromActive(event.scid) }
             }
+            promise?.completeWith(result)
         #endif
 
         default:
@@ -461,6 +463,11 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
 @available(anyAppleOS 27, *)
 @available(*, unavailable)
 extension QUICConnectionChannel.ConnectionView: Sendable where Consumer: ~Copyable {}
+
+/// The connection's ``QUICSourceConnectionIDs`` keep the channel's registrar up to date through the
+/// view.
+@available(anyAppleOS 27, *)
+extension QUICConnectionChannel.ConnectionView: QUICConnectionIDRegistrar where Consumer: ~Copyable {}
 
 @available(anyAppleOS 27, *)
 extension QUICConnectionChannel.ConnectionView where Consumer: ~Copyable {

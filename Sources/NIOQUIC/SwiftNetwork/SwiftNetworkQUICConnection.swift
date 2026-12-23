@@ -34,17 +34,6 @@ import Darwin
 
 @available(anyAppleOS 27, *)
 private enum ConnectionConstants {
-    /// The RFC gives a minimum number of connection IDs that implementations should support.
-    /// Exception: Connections with zero-length connection IDs should not advertise additional ones.
-    static var minimumConnectionIDs: Int { 2 }
-
-    /// Even if our peer supports more connection IDs, we will only advertise up to this limit.
-    static var maximumAnnouncedConnectionIDs: Int { 8 }
-
-    /// Retired connection IDs are remembered to catch reissuance, but only up to twice as many as we advertise.
-    /// Older ones are forgotten to avoid boundless state.
-    static var maximumRetiredConnectionIDs: Int { 2 * Self.maximumAnnouncedConnectionIDs }
-
     /// The most paths a connection tracks, the active one included. A packet from a new address beyond that makes
     /// room for its path by dropping an older (unvalidated) one. This limit prevents peers from accumulating state
     /// by spoofing paths.
@@ -106,13 +95,8 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
     private let swiftNetworkParameters: SwiftNetwork.Parameters
     private let eventLoop: any EventLoop
 
-    // All active source connection IDs.
-    private var activeSCIDs: [QUICConnectionID]
-    // The most recently retired connection IDs, oldest first.
-    private var retiredSCIDs = [QUICConnectionID]()
-    // The order of adding and retiring new connection IDs might leave us with an empty list.
-    // To prevent that we buffer removal of the last ID until we receive a new one.
-    private var scidPendingDeletion: QUICConnectionID?
+    /// The connection IDs that route the peer's packets to the connection.
+    private var sourceConnectionIDs: QUICSourceConnectionIDs
 
     private var connectionNewFlowHandler: QUICChannelNewFlowHandler<Consumer>?
     /// The keep-alive interval, until the connection connects and sets it.
@@ -334,7 +318,7 @@ final class SwiftNetworkQUICConnection<Consumer: QUICStreamConsumer & ~Copyable>
         self.remoteAddress = SendableAddress(remoteAddress)
         self.statelessResetTokenGenerator = statelessResetTokenGenerator
 
-        self.activeSCIDs = [sourceConnectionID]
+        self.sourceConnectionIDs = QUICSourceConnectionIDs(initial: sourceConnectionID)
 
         var swiftNetworkParameters = SwiftNetwork.Parameters()
         self.eventLoop = eventLoop
@@ -1189,36 +1173,6 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
         _ extraConnectionID: QUICConnectionID,
         in eventContext: inout NetworkContext.EventContext
     ) {
-        assert(self.activeSCIDs.count >= 1, "Cannot associate a new connection ID without an existing one")
-
-        if self.activeSCIDs.contains(extraConnectionID) {
-            self.log("Connection ID \(extraConnectionID) is already associated with this connection")
-            // We can get repeated frames for the same connection ID (provided they have the same sequence number).
-            // We cannot check this here, but Swift QUIC should have caught such a violation.
-            return
-        }
-
-        if self.retiredSCIDs.contains(extraConnectionID) {
-            self.logger.error("Retired connection ID \(extraConnectionID) as issued again.")
-            // RFC: "As a trivial example, this means the same connection ID MUST NOT be issued more than once on the same connection."
-            self.scheduleConnectionClose(
-                error: QUICTransportError.QUICTransportErrorCode.protocolViolation,
-                reason: "Protocol violation: The same connection ID must not be issued more than once"
-            )
-            return
-        }
-
-        guard let existingSCID = self.activeSCIDs.first else {
-            self.logger.error(
-                "Cannot associate new Connection ID (\(extraConnectionID)) because we don't have an existing connection ID"
-            )
-            self.scheduleConnectionClose(
-                error: QUICTransportError.QUICTransportErrorCode.internalError,
-                reason: "Internal server error: Failed to add extra connection ID"
-            )
-            return
-        }
-
         guard let channelView = self.channelView else {
             self.logger.error(
                 "Cannot associate new Connection ID (\(extraConnectionID)) because the callback is missing"
@@ -1231,36 +1185,30 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
             return
         }
 
-        self.log(
-            "Associating extra inbound connection ID: \(extraConnectionID) for connection with existing ID: \(existingSCID)"
-        )
-
-        // Add this to our list to avoid repeatedly going to the QUIC handler. Our peers are allowed to send this frame repeatedly.
-        self.activeSCIDs.append(extraConnectionID)
-
         // Propagate the association to the QUIC handler. The channel fires `QUICSCIDAssociatedEvent`
         // once the event context is released.
-        let associated = channelView.associate(extraConnectionID)
-
-        if associated {
+        switch self.sourceConnectionIDs.associate(extraConnectionID, with: channelView) {
+        case .associated:
+            self.log("Associated extra inbound connection ID: \(extraConnectionID)")
             self.callouts.add(.connection(self, .connectionIDAssociated(extraConnectionID)), in: &eventContext)
             // Sometimes connection IDs are retired before new ones are added. Each connection requires at least one ID to refer
             // to its channel. Remove the ID pending deletion now that a new ID is available.
-            if let obsoleteSCID = self.scidPendingDeletion {
-                // Only clear the pending deletion if it was actually retired. If it couldn't be
-                // (e.g. the ID being associated *is* the pending one, so it's still our only
-                // active ID), keep it buffered so a later distinct association can retire it.
-                if self.handleRetireConnectionID(obsoleteSCID, in: &eventContext) {
-                    self.scidPendingDeletion = nil
-                }
+            if let obsoleteSCID = self.sourceConnectionIDs.takeDeferredRetirement() {
+                self.handleRetireConnectionID(obsoleteSCID, in: &eventContext)
             }
-        } else {
+        case .alreadyAssociated:
+            // We can get repeated frames for the same connection ID (provided they have the same sequence number).
+            // We cannot check this here, but Swift QUIC should have caught such a violation.
+            self.log("Connection ID \(extraConnectionID) is already associated with this connection")
+        case .reissued:
+            self.logger.error("Retired connection ID \(extraConnectionID) as issued again.")
+            // RFC: "As a trivial example, this means the same connection ID MUST NOT be issued more than once on the same connection."
+            self.scheduleConnectionClose(
+                error: QUICTransportError.QUICTransportErrorCode.protocolViolation,
+                reason: "Protocol violation: The same connection ID must not be issued more than once"
+            )
+        case .rejected:
             self.logger.error("Failed to associate extra Connection ID: \(extraConnectionID)")
-
-            // Remove the ID again.
-            if let idx = self.activeSCIDs.firstIndex(of: extraConnectionID) {
-                self.activeSCIDs.remove(at: idx)
-            }
             // Failed to make the new association. Close the connection with an internal server error.
             self.scheduleConnectionClose(
                 error: QUICTransportError.QUICTransportErrorCode.internalError,
@@ -1286,44 +1234,16 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
         }
     }
 
-    /// Cache recently a retired connection IDs to catch reissuance.
-    private func rememberRetiredSCID(_ connectionID: QUICConnectionID) {
-        self.retiredSCIDs.append(connectionID)
-        if self.retiredSCIDs.count > ConnectionConstants.maximumRetiredConnectionIDs {
-            self.retiredSCIDs.removeFirst()
-        }
-    }
-
     /// Handles removal of retired inbound connection IDs propagated by the peer.
     /// This method is called when a `RETIRE_CONNECTION_ID` frame is received from the peer.
     /// It forwards the removal request to the QUICHandler which owns the multiplexer.
     ///
     /// - Parameters:
     ///   - retiredConnectionID: The retired connection ID to remove
-    /// - Returns: `true` if the ID was actually retired. `false` if the retirement was
-    ///   buffered (it was our last active ID) or skipped (unknown ID / missing callback).
-    ///   Callers processing a deferred retirement use this to decide whether to clear
-    ///   `scidPendingDeletion`: a buffered retirement must stay pending so a later
-    ///   association of a *different* ID can retire it.
-    @discardableResult
     private func handleRetireConnectionID(
         _ retiredConnectionID: QUICConnectionID,
         in eventContext: inout NetworkContext.EventContext
-    ) -> Bool {
-        guard let index = self.activeSCIDs.firstIndex(of: retiredConnectionID) else {
-            self.log("Connection ID \(retiredConnectionID) is not associated with this connection")
-            return false
-        }
-
-        // Removing the last ID will make the channel inaccessible. Buffer deletion until a new ID is available.
-        guard self.activeSCIDs.count > 1 else {
-            self.log(
-                "Buffering removal of retired inbound connection ID \(retiredConnectionID) since it is our only available ID"
-            )
-            self.scidPendingDeletion = retiredConnectionID
-            return false
-        }
-
+    ) {
         guard let channelView = self.channelView else {
             self.logger.error("Cannot retire Connection ID (\(retiredConnectionID)) because the callback is missing")
             // The callback is missing. Close the connection with an internal server error.
@@ -1331,32 +1251,28 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
                 error: QUICTransportError.QUICTransportErrorCode.internalError,
                 reason: "Internal server error: Failed to retire connection ID"
             )
-            return false
+            return
         }
 
-        // Remove it first, so repeated calls will exit early.
-        self.activeSCIDs.remove(at: index)
-
         // The channel fires `QUICSCIDRetiredEvent` once the event context is released.
-        let retired = channelView.retire(retiredConnectionID)
-
-        if retired {
+        switch self.sourceConnectionIDs.retire(retiredConnectionID, with: channelView) {
+        case .retired:
             self.callouts.add(.connection(self, .connectionIDRetired(retiredConnectionID)), in: &eventContext)
-            // It's gone. Save it to check ID reuse. This might not be worth it, but we can save them for now.
-            self.rememberRetiredSCID(retiredConnectionID)
             // Generate a replacement CID.
             self.announceNewConnectionID(in: &eventContext)
-            return true
-        } else {
+        case .notAssociated:
+            self.log("Connection ID \(retiredConnectionID) is not associated with this connection")
+        case .deferred:
+            self.log(
+                "Buffering removal of retired inbound connection ID \(retiredConnectionID) since it is our only available ID"
+            )
+        case .rejected:
             self.logger.error("Failed to retire extra Connection ID: \(retiredConnectionID)")
-            // Add the ID again. Just in case.
-            self.activeSCIDs.append(retiredConnectionID)
             // Failed to retire the connection ID. Close the connection with an internal server error.
             self.scheduleConnectionClose(
                 error: QUICTransportError.QUICTransportErrorCode.internalError,
                 reason: "Internal server error: Failed to retire connection ID"
             )
-            return false
         }
     }
 }
@@ -1372,26 +1288,6 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
         if !self.removeStreamHandler(streamID: streamID) {
             log("[S\(streamID)] not found, ignoring")
         }
-    }
-
-    enum CIDAnnouncementDecision: Equatable {
-        case announce(count: Int)
-        case closeTransportParameterError(reason: String)
-    }
-
-    static func decideCIDAnnouncementCount(
-        peerAnnouncedLimit: Int?,
-        localAnnouncementCap: Int
-    ) -> CIDAnnouncementDecision {
-        // In the absence of an advertised limit use the RFC default of 2.
-        let peerLimit = peerAnnouncedLimit ?? ConnectionConstants.minimumConnectionIDs
-        if peerLimit < ConnectionConstants.minimumConnectionIDs {
-            return .closeTransportParameterError(
-                reason: "advertised active_connection_id_limit must be at least 2"
-            )
-        }
-        // One CID is already in use.
-        return .announce(count: min(localAnnouncementCap, peerLimit - 1))
     }
 
     /// Handle connected events from SwiftNetwork for connection-level handlers (e.g., newFlowHandler).
@@ -1435,9 +1331,9 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
                 .connectionMetadata?
                 .activeConnectionIDLimit
 
-            let action = Self.decideCIDAnnouncementCount(
+            let action = QUICSourceConnectionIDs.decideCIDAnnouncementCount(
                 peerAnnouncedLimit: announcedPeerLimit,
-                localAnnouncementCap: ConnectionConstants.maximumAnnouncedConnectionIDs
+                localAnnouncementCap: QUICSourceConnectionIDs.maximumAnnouncedConnectionIDs
             )
             switch action {
             case .closeTransportParameterError(let reason):
@@ -1614,45 +1510,16 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
 @available(anyAppleOS 27, *)
 extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
     #if DEBUG  // For testing purposes only
-    /// Injects a connection ID into the retired set. Useful for testing because it allows
-    /// triggering the protocol violation path when the peer reissues this ID.
-    func _forTesting_addRetiredSCID(_ connectionID: QUICConnectionID) {
-        self.rememberRetiredSCID(connectionID)
-    }
-
-    /// Returns the retired source connection IDs that are checked against reissued ones, oldest first.
-    func _forTesting_getRetiredSCIDs() -> [QUICConnectionID] {
-        self.retiredSCIDs
-    }
-
-    /// Returns the current list of active source connection IDs.
-    /// Useful for tests that need to discover the initial SCID (which doesn't generate an event).
-    func _forTesting_getActiveSCIDs() -> [QUICConnectionID] {
-        self.activeSCIDs
+    /// Runs `body` with the connection's source connection IDs, which it may change without telling
+    /// the registrar.
+    func _forTesting_withSourceConnectionIDs<Value>(_ body: (inout QUICSourceConnectionIDs) -> Value) -> Value {
+        body(&self.sourceConnectionIDs)
     }
 
     /// Returns the installed datagram transport. Useful for tests that check what
     /// `setDatagramTransport(_:)` does with the transport it replaces.
     func _forTesting_getDatagramTransport() -> DatagramTransport? {
         self.datagramTransport
-    }
-
-    /// Removes a connection ID from `activeSCIDs` without calling the `retireConnectionID`
-    /// callback. This preserves routing in the parent multiplexer while allowing tests to
-    /// manipulate the active SCID set. Mirrors the buffering logic of `handleRetireConnectionID`:
-    /// if this is the last active SCID, it is stored in `scidPendingDeletion` instead of removed.
-    func _forTesting_removeFromActiveSCIDs(_ connectionID: QUICConnectionID) {
-        guard let index = self.activeSCIDs.firstIndex(of: connectionID) else {
-            return
-        }
-
-        guard self.activeSCIDs.count > 1 else {
-            self.scidPendingDeletion = connectionID
-            return
-        }
-
-        self.activeSCIDs.remove(at: index)
-        self.rememberRetiredSCID(connectionID)
     }
 
     /// Moves the connection to the connected state, as if the handshake had completed.
@@ -1700,7 +1567,7 @@ extension SwiftNetworkQUICConnection where Consumer: ~Copyable {
     func _forTesting_handleRetireConnectionID(_ connectionID: QUICConnectionID) {
         guard let newFlowHandler = self.connectionNewFlowHandler else { return }
         self.callouts.enter(as: newFlowHandler) { eventContext in
-            _ = self.handleRetireConnectionID(connectionID, in: &eventContext)
+            self.handleRetireConnectionID(connectionID, in: &eventContext)
         }
     }
     #endif

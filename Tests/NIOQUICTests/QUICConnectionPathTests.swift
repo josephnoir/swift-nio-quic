@@ -377,20 +377,6 @@ struct QUICConnectionPathTests {
     }
 
     @available(anyAppleOS 27, *)
-    @Test
-    func connectionRemembersOnlyTheMostRecentRetiredConnectionIDs() throws {
-        let connection = try self.makeConnection(role: .server)
-        var rng: any RandomNumberGenerator = SystemRandomNumberGenerator()
-        let retiredIDs = (0..<17).map { _ in QUICConnectionID.random(using: &rng) }
-
-        for retiredID in retiredIDs {
-            connection._forTesting_addRetiredSCID(retiredID)
-        }
-        // Twice the 8 connection IDs a connection hands out at most.
-        #expect(connection._forTesting_getRetiredSCIDs() == Array(retiredIDs.suffix(16)))
-    }
-
-    @available(anyAppleOS 27, *)
     @Test func pathCurrentOfActivePathFiresNoEvent() throws {
         let newPath = QUICPathUpdateEvent(remoteAddress: Self.newAddress, isValidated: false)
         let recorder = QUICPathUpdateEventRecorder()

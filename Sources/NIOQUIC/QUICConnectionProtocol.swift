@@ -95,24 +95,49 @@ extension QUICConnectionChannel where Consumer: ~Copyable {
         case live(SwiftNetworkQUICConnection<Consumer>)
         case standalone(StandaloneQUICDriver<Consumer>)
         case test(any QUICConnectionProtocol)
+    }
+}
 
-        func withLiveOnly(
-            promise: EventLoopPromise<Void>? = nil,
-            execute body: (SwiftNetworkQUICConnection<Consumer>) throws -> Void
-        ) {
-            switch self {
-            case .live(let connection):
-                do {
-                    try body(connection)
-                    promise?.succeed()
-                } catch {
-                    promise?.fail(error)
-                }
-            case .standalone, .test:
-                promise?.fail(ChannelError.operationUnsupported)
-            }
+// MARK: - Connection IDs
+
+@available(anyAppleOS 27, *)
+extension QUICConnectionChannel.Connection where Consumer: ~Copyable {
+    /// Announces `connectionID` to the peer, which can then reach the connection with it.
+    ///
+    /// - Precondition: `connectionID` must be longer than 0 bytes.
+    func requestAssociationOfConnectionID(_ connectionID: QUICConnectionID) throws {
+        switch self {
+        case .live(let connection):
+            try connection.requestAssociationOfConnectionID(connectionID)
+        case .standalone, .test:
+            throw ChannelError.operationUnsupported
         }
     }
+
+    /// Retires `connectionID`, which the connection uses to reach the peer.
+    func requestRetirementOfConnectionID(_ connectionID: QUICConnectionID) throws {
+        switch self {
+        case .live(let connection):
+            try connection.requestRetirementOfConnectionID(connectionID)
+        case .standalone, .test:
+            throw ChannelError.operationUnsupported
+        }
+    }
+
+    #if DEBUG
+    /// Runs `body` with the connection's source connection IDs, which it may change without telling
+    /// the registrar.
+    func _forTesting_withSourceConnectionIDs<Value>(
+        _ body: (inout QUICSourceConnectionIDs) -> Value
+    ) throws -> Value {
+        switch self {
+        case .live(let connection):
+            return connection._forTesting_withSourceConnectionIDs(body)
+        case .standalone, .test:
+            throw ChannelError.operationUnsupported
+        }
+    }
+    #endif
 }
 
 @available(anyAppleOS 27, *)
