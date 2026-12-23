@@ -16,10 +16,14 @@ jobs:
     with:
       name: tests
 
-      # Linux
+      # Linux. `Standalone-Test` runs every connection on the standalone driver, which isn't the
+      # default yet, on one Swift version.
       linux_command: |
         Test: swift test
         Release-Build: swift build -c release
+        Standalone-Test:
+          command: NIOQUIC_DRIVER=standalone swift test
+          versions: ["6.4"]
       linux_version_overrides: |
         default: -Xswiftc -warnings-as-errors --explicit-target-dependency-import-check error
         nightly-main: --explicit-target-dependency-import-check error
