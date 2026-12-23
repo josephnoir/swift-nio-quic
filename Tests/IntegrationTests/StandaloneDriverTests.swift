@@ -14,10 +14,13 @@
 
 #if DEBUG  // These tests rely on debug only API.
 
+import Logging
 import NIOConcurrencyHelpers
 import NIOCore
 import NIOPosix
 import Testing
+
+import struct NIOQUICHelpers.QUICStreamInitializerParameters
 
 @testable import NIOQUIC
 
@@ -72,9 +75,86 @@ struct StandaloneDriverTests {
         try await serverReleased.futureResult.get()
     }
 
+    /// Nothing keeps a closed connection's driver alive once it has run stream channels: not its
+    /// stream channels, its timer, its wake-up or its channel.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: Closer.allCases)
+    func aClosedConnectionWithStreamChannelsIsReleased(closer: Closer) async throws {
+        let clientReleased = makePromise(of: Void.self, timeout: .seconds(10))
+        let serverReleased = makePromise(of: Void.self, timeout: .seconds(10))
+
+        // In a function of its own, so that the test holds none of the channels as it waits.
+        try await Self.runStreamAndClose(closer: closer, clientReleased: clientReleased, serverReleased: serverReleased)
+
+        try await clientReleased.futureResult.get()
+        try await serverReleased.futureResult.get()
+    }
+
+    /// Runs a stream on a pair of standalone connections, then closes them from `closer`'s side.
+    @available(anyAppleOS 27, *)
+    private static func runStreamAndClose(
+        closer: Closer,
+        clientReleased: EventLoopPromise<Void>,
+        serverReleased: EventLoopPromise<Void>
+    ) async throws {
+        let eventLoopGroup = MultiThreadedEventLoopGroup.singleton
+        let host = "127.0.0.1"
+        // Not a promise: its future would keep the channel.
+        let serverConnectionBox = NIOLockedValueBox<(any Channel)?>(nil)
+
+        let serverChannel = try await createServerChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: Logger(label: "Server"),
+            driver: .standalone,
+            inboundConnectionInitializer: { connectionChannel, _ in
+                serverConnectionBox.withLockedValue { $0 = connectionChannel }
+                return connectionChannel.eventLoop.makeSucceededVoidFuture()
+            },
+            noMoreConnections: {}
+        ).get()
+        let clientChannel = try await createClientChannel(
+            eventLoopGroup: eventLoopGroup,
+            host: host,
+            port: 0,
+            logger: Logger(label: "Client"),
+            driver: .standalone
+        ).get()
+
+        let (clientConnection, streamCreator) = try await connectOutbound(
+            clientChannel,
+            host: host,
+            port: serverChannel.localAddress!.port!
+        )
+
+        // Both connections run a stream channel before the close.
+        let stream = try await streamCreator.createBidirectionalStream { streamInitializer in
+            streamInitializer.channel.eventLoop.makeSucceededFuture(streamInitializer.channel)
+        }.get()
+        try await stream.writeAndFlush(ByteBuffer(string: "GET"))
+        try await stream.close()
+        let serverConnection = try #require(serverConnectionBox.withLockedValue { $0.take() })
+
+        try await Self.onRelease(of: clientConnection, QUICStreamChannels.self, succeed: clientReleased)
+        try await Self.onRelease(of: serverConnection, QUICStreamChannels.self, succeed: serverReleased)
+
+        switch closer {
+        case .client:
+            try await clientConnection.close()
+        case .server:
+            try await serverConnection.close()
+        }
+        try await clientConnection.closeFuture.get()
+        try await serverConnection.closeFuture.get()
+
+        try await clientChannel.close()
+        try await serverChannel.close()
+    }
+
     /// Succeeds `promise` once the driver behind `channel` is released.
     @available(anyAppleOS 27, *)
-    private static func onRelease<Consumer: QUICStreamConsumer>(
+    private static func onRelease<Consumer: QUICStreamConsumer & ~Copyable>(
         of channel: any Channel,
         _ consumer: Consumer.Type,
         succeed promise: EventLoopPromise<Void>
