@@ -23,4 +23,9 @@ jobs:
       setup_command: |
         git clone --depth 1 https://github.com/apple/swift-nio-http3.git ../swift-nio-http3
         swift package --package-path ../swift-nio-http3 edit swift-nio-quic --path "$(pwd)"
-      command: swift test --package-path ../swift-nio-http3 --filter H3IntegrationTests
+      # Once on the default driver, then with every connection on the standalone driver, which
+      # isn't the default yet. The second run reuses the first one's build.
+      command: >-
+        swift test --package-path ../swift-nio-http3 --filter H3IntegrationTests &&
+        NIOQUIC_DRIVER=standalone swift test --package-path ../swift-nio-http3 --skip-build
+        --filter H3IntegrationTests
